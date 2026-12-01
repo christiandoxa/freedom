@@ -1,11 +1,9 @@
 #!/usr/bin/python3 -I
-"""Redirect outbound HTTPS over TCP through a local tpws proxy on Linux."""
+"""Run a local web proxy on Linux, macOS, or Windows."""
 
 import argparse
-import fcntl
 import os
 from pathlib import Path
-import pwd
 import shutil
 import signal
 import socket
@@ -21,7 +19,6 @@ LOCAL_IPV4 = (
     "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, "
     "172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4"
 )
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def require_command(name):
@@ -67,6 +64,8 @@ def wait_for_proxy(proxy):
 
 
 def run_session():
+    import pwd
+
     if nft("list", "table", "inet", TABLE, check=False).returncode == 0:
         raise RuntimeError("The freedom nftables table already exists.")
 
@@ -76,7 +75,7 @@ def run_session():
         nonlocal stopping
         stopping = True
 
-    for signum in STOP_SIGNALS:
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, request_stop)
 
     user = pwd.getpwnam("nobody")
@@ -113,8 +112,9 @@ def run_session():
                         proxy.kill()
 
 
-def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+def run_linux_redirect():
+    import fcntl
+
     if os.geteuid() != 0:
         script = str(Path(__file__).resolve())
         sudo = require_command("sudo")
@@ -132,8 +132,44 @@ def main():
         run_session()
 
 
+def run_web_proxy(proxy_only):
+    node = shutil.which("node")
+    if node is None:
+        raise RuntimeError("Install Node.js 24 or newer to run the web proxy.")
+
+    cli = Path(__file__).resolve().parent / "node_modules" / "green-tunnel" / "dist" / "main.js"
+    if not cli.is_file():
+        raise RuntimeError("Run npm ci in the project directory to install the web proxy.")
+
+    command = [node, str(cli), "--host", "127.0.0.1", "--port", str(PORT), "--dns", "plain", "--tls-records"]
+    if proxy_only:
+        command.append("--no-system-proxy")
+
+    if sys.platform != "win32":
+        os.execv(node, command)
+
+    # Both processes receive Ctrl+C. Let the proxy restore Windows settings before returning.
+    previous_handler = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        return subprocess.run(command, check=False).returncode
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--proxy-only", action="store_true", help="Run the HTTP proxy for manual client configuration.")
+    options = parser.parse_args()
+
+    if sys.platform == "linux" and not options.proxy_only:
+        return run_linux_redirect()
+    if sys.platform in ("linux", "darwin", "win32"):
+        return run_web_proxy(options.proxy_only)
+    parser.error("Freedom supports Linux, macOS, and Windows.")
+
+
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(f"freedom.py failed. {error}")

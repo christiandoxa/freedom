@@ -1,0 +1,10 @@
+{
+  "name": "freedom-proxy",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "green-tunnel": "3.0.5"
+  }
+}
