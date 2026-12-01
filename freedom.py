@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from time import sleep
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 import zipfile
 
@@ -55,10 +57,18 @@ def confirm_install(dependencies):
 
 
 def download_verified(url, expected_sha256, destination):
-    with urlopen(url, timeout=30) as response:
-        if not response.geturl().startswith("https://"):
-            raise RuntimeError("The download was redirected away from HTTPS.")
-        contents = response.read(DOWNLOAD_LIMIT + 1)
+    for attempt in (1, 2):
+        try:
+            with urlopen(url, timeout=30) as response:
+                if not response.geturl().startswith("https://"):
+                    raise RuntimeError("The download was redirected away from HTTPS.")
+                contents = response.read(DOWNLOAD_LIMIT + 1)
+            break
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+            if attempt == 2 or (isinstance(error, HTTPError) and error.code < 500):
+                raise RuntimeError(f"Could not download {destination.name}. {error}") from error
+            print(f"Download interrupted for {destination.name}. Retrying.", file=sys.stderr, flush=True)
+            sleep(1)
     if len(contents) > DOWNLOAD_LIMIT or hashlib.sha256(contents).hexdigest() != expected_sha256:
         raise RuntimeError(f"Checksum verification failed for {destination.name}.")
     destination.write_bytes(contents)

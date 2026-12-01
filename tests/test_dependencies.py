@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 
 import freedom
 
@@ -67,3 +68,18 @@ class DependencyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Checksum verification failed"):
                 freedom.download_verified("https://example.com/archive", digest, output)
             self.assertFalse(output.exists())
+
+    @patch("freedom.sleep")
+    def test_download_retries_a_timeout_before_verifying_the_file(self, pause):
+        with TemporaryDirectory() as directory, patch("freedom.urlopen") as open_url:
+            request = open_url.return_value
+            response = request.__enter__.return_value
+            response.geturl.return_value = "https://example.com/archive"
+            response.read.return_value = b"verified data"
+            open_url.side_effect = [URLError(TimeoutError()), request]
+            output = Path(directory) / "archive"
+            digest = hashlib.sha256(b"verified data").hexdigest()
+            freedom.download_verified("https://example.com/archive", digest, output)
+            self.assertEqual(output.read_bytes(), b"verified data")
+        self.assertEqual(open_url.call_count, 2)
+        pause.assert_called_once_with(1)
