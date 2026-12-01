@@ -8,6 +8,11 @@ import freedom
 
 
 class DependencyTests(unittest.TestCase):
+    def test_standalone_elevation_relaunches_the_executable(self):
+        with patch.object(freedom.sys, "frozen", True, create=True), patch.dict(freedom.os.environ):
+            self.assertEqual(freedom.elevation_command(), [freedom.sys.executable])
+            self.assertEqual(freedom.os.environ["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
     @patch("freedom.install_linux_packages")
     @patch("freedom.install_tpws")
     @patch("freedom.shutil.which", return_value=None)

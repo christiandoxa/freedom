@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -81,10 +82,12 @@ def serve_origin(tls=None):
 
 
 def main():
+    executable = os.environ.get("FREEDOM_TEST_EXECUTABLE")
+    command = [str(Path(executable).resolve())] if executable else [sys.executable, str(SCRIPT)]
     with TemporaryDirectory() as directory:
         server_tls, client_tls = tls_contexts(directory)
         with serve_origin() as http_port, serve_origin(server_tls) as https_port:
-            proxy = subprocess.Popen([sys.executable, str(SCRIPT), "--proxy-only"])
+            proxy = subprocess.Popen([*command, "--proxy-only"])
             try:
                 wait_for_listener(proxy)
                 verify_request(http_port)

@@ -2,7 +2,21 @@
 
 Freedom redirects application traffic through a local backend on Linux, macOS, and Windows. TLS record fragmentation applies to outbound HTTPS over TCP port 443 across domains. Connectivity depends on the network and destination.
 
-## Run
+## Standalone releases
+
+Download the archive for your OS and CPU from [GitHub Releases](https://github.com/christiandoxa/freedom/releases) and extract the entire `freedom` folder. Each archive includes Python and the libraries needed to run the executable.
+
+| OS | Archives | Run from the extracted folder |
+| --- | --- | --- |
+| Linux | `freedom-linux-x64.tar.gz`, `freedom-linux-arm64.tar.gz` | `./freedom` |
+| macOS | `freedom-macos-x64.tar.gz`, `freedom-macos-arm64.tar.gz` | `./freedom` |
+| Windows | `freedom-windows-x64.zip`, `freedom-windows-arm64.zip` | `.\freedom.exe` |
+
+Linux builds use Ubuntu 22.04 as the glibc baseline. On macOS, use `x64` for Intel and `arm64` for Apple silicon. Windows and macOS binaries ship without a publisher signature. Use `SHA256SUMS` from the release to verify the downloaded archive.
+
+Run Freedom in an interactive terminal. It requests administrator privileges and offers to install any missing networking tools. Press `Ctrl+C` in the running terminal to stop Freedom and restore routing.
+
+## Run from source
 
 Install Python 3.8 or newer and run the script from an interactive terminal.
 
@@ -31,3 +45,5 @@ Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at 
 ## Continuous integration
 
 GitHub Actions checks installation prompts and local HTTP and HTTPS requests on Linux, macOS, and Windows. It also tests temporary redirection and route cleanup on each OS.
+
+The release workflow builds and tests each standalone archive on its target OS and CPU. Pushing a `v*` tag publishes the archives and their SHA-256 checksums.

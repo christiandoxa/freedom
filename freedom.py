@@ -2,6 +2,7 @@
 """Temporarily redirect web traffic on Linux, macOS, or Windows."""
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -286,15 +287,21 @@ def run_session():
                         proxy.kill()
 
 
+def elevation_command():
+    if getattr(sys, "frozen", False):
+        os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        return [sys.executable]
+    python = require_command("python3") if sys.platform == "linux" else sys.executable
+    return [python, "-I", str(Path(__file__).resolve())]
+
+
 def run_linux_redirect():
     import fcntl
 
     ensure_linux_dependencies()
     if os.geteuid() != 0:
-        script = str(Path(__file__).resolve())
         sudo = require_command("sudo")
-        python = require_command("python3")
-        os.execv(sudo, [sudo, "--", python, "-I", script])
+        os.execv(sudo, [sudo, "--", *elevation_command()])
 
     require_command("nft")
     require_command("tpws")
@@ -363,23 +370,20 @@ def run_sing_box(executable, config):
 
 
 def run_native_redirect():
-    script = str(Path(__file__).resolve())
     if sys.platform == "win32":
-        import ctypes
-
         shell = ctypes.windll.shell32
         if not shell.IsUserAnAdmin():
             execute = shell.ShellExecuteW
             execute.argtypes = [ctypes.c_void_p, *(ctypes.c_wchar_p,) * 4, ctypes.c_int]
             execute.restype = ctypes.c_void_p
-            arguments = subprocess.list2cmdline(["-I", script])
-            result = execute(None, "runas", sys.executable, arguments, None, 1)
+            executable, *arguments = elevation_command()
+            result = execute(None, "runas", executable, subprocess.list2cmdline(arguments), None, 1)
             if not result or result <= 32:
                 raise RuntimeError("Freedom requires an administrator terminal to set up system routing.")
             return
     elif os.geteuid() != 0:
         sudo = require_command("sudo")
-        os.execv(sudo, [sudo, "--", sys.executable, "-I", script])
+        os.execv(sudo, [sudo, "--", *elevation_command()])
     return run_sing_box(ensure_sing_box(privileged=True), sing_box_config(proxy_only=False))
 
 
@@ -390,6 +394,16 @@ def main():
 
     if sys.platform not in ("linux", "darwin", "win32"):
         parser.error("Freedom supports Linux, macOS, and Windows.")
+    if getattr(sys, "frozen", False):
+        # Restore the system library search path for networking tools launched by the bundle.
+        if sys.platform == "win32":
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        elif sys.platform == "linux":
+            original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+            if original is None:
+                os.environ.pop("LD_LIBRARY_PATH", None)
+            else:
+                os.environ["LD_LIBRARY_PATH"] = original
     if options.proxy_only:
         return run_sing_box(ensure_sing_box(), sing_box_config(proxy_only=True))
     if sys.platform == "linux":
@@ -403,4 +417,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:
-        sys.exit(f"freedom.py failed. {error}")
+        sys.exit(f"Freedom failed. {error}")
