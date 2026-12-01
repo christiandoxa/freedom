@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
-"""Temporarily redirect web traffic on Linux, macOS, or Windows."""
+"""Temporarily route outbound traffic on Linux, macOS, or Windows."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
@@ -11,7 +12,6 @@ import platform
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tarfile
@@ -22,8 +22,6 @@ import zipfile
 
 
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/libexec/freedom"
-ZAPRET_VERSION = "v72.13"
-ZAPRET_SHA256 = "25c74e6c5f48963fa244c2955e76694a07c39447245a0457e2efdc74b3317e68"
 SING_BOX_VERSION = "1.14.6"
 SING_BOX_SHA256 = {
     "linux-amd64": "273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b",
@@ -35,11 +33,6 @@ SING_BOX_SHA256 = {
 }
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
-TABLE = "freedom"
-LOCAL_IPV4 = (
-    "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, "
-    "172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4"
-)
 
 
 def require_command(name):
@@ -76,18 +69,9 @@ def architecture():
     return {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
 
 
-def run_as_admin(command):
-    if os.geteuid() == 0:
-        subprocess.run(command, check=True)
-    elif sudo := shutil.which("sudo", path=SYSTEM_PATH):
-        subprocess.run([sudo, "--", *command], check=True)
-    elif su := shutil.which("su", path=SYSTEM_PATH):
-        subprocess.run([su, "-c", shlex.join(command), "root"], check=True)
-    else:
-        raise RuntimeError("Open a root terminal to install these tools.")
-
-
-def install_linux_packages(packages):
+def install_linux_sudo():
+    confirm_install(["sudo"])
+    su = require_command("su")
     managers = {
         "apt-get": ("install", "-y", "--no-install-recommends"),
         "dnf": ("install", "-y"),
@@ -98,47 +82,13 @@ def install_linux_packages(packages):
     for manager, arguments in managers.items():
         command = shutil.which(manager, path=SYSTEM_PATH)
         if command:
+            commands = []
             if manager == "apt-get":
-                run_as_admin([command, "update"])
-            run_as_admin([command, *arguments, *packages])
+                commands.append(shlex.join([command, "update"]))
+            commands.append(shlex.join([command, *arguments, "sudo"]))
+            subprocess.run([su, "-c", " && ".join(commands), "root"], check=True)
             return
-    raise RuntimeError(f"Install {', '.join(packages)} with your distribution's package manager.")
-
-
-def install_tpws():
-    variant = {"amd64": "linux-x86_64", "arm64": "linux-arm64"}.get(architecture())
-    if variant is None:
-        raise RuntimeError("Install tpws from zapret for this Linux architecture.")
-    release = f"zapret-{ZAPRET_VERSION}"
-    with TemporaryDirectory() as directory:
-        archive = Path(directory) / f"{release}.tar.gz"
-        url = f"https://github.com/bol-van/zapret/releases/download/{ZAPRET_VERSION}/{archive.name}"
-        download_verified(url, ZAPRET_SHA256, archive)
-        binary = Path(directory) / "tpws"
-        with tarfile.open(archive, "r:gz") as package:
-            member = package.getmember(f"{release}/binaries/{variant}/tpws")
-            if not member.isfile():
-                raise RuntimeError("The verified release does not contain a regular tpws executable.")
-            with package.extractfile(member) as source, binary.open("wb") as target:
-                shutil.copyfileobj(source, target)
-        if not shutil.which("tpws", path=SYSTEM_PATH):
-            run_as_admin([require_command("install"), "-m", "0755", str(binary), "/usr/local/bin/tpws"])
-
-
-def ensure_linux_dependencies():
-    packages = []
-    if os.geteuid() != 0 and not shutil.which("sudo", path=SYSTEM_PATH):
-        packages.append("sudo")
-    if not shutil.which("nft", path=SYSTEM_PATH):
-        packages.append("nftables")
-    needs_tpws = not shutil.which("tpws", path=SYSTEM_PATH)
-    missing = packages + (["tpws from the verified zapret release"] if needs_tpws else [])
-    if missing:
-        confirm_install(missing)
-        if packages:
-            install_linux_packages(packages)
-        if needs_tpws:
-            install_tpws()
+    raise RuntimeError("Install sudo with your distribution's package manager or run Freedom as root.")
 
 
 def install_sing_box(runtime, filename, checksum, executable):
@@ -203,90 +153,6 @@ def ensure_sing_box(privileged=False):
     return str(binary)
 
 
-def nft(*args, rules=None, check=True):
-    result = subprocess.run(
-        ["nft", *args], input=rules, text=True, capture_output=True,
-        timeout=6, start_new_session=True,
-    )
-    if check and result.returncode:
-        raise RuntimeError(result.stderr.strip() or "nftables could not apply the requested rule.")
-    return result
-
-
-def web_rules(proxy_uid):
-    return f"""\
-create table inet {TABLE}
-add chain inet {TABLE} output {{ type nat hook output priority dstnat + 5; policy accept; }}
-add rule inet {TABLE} output meta skuid {proxy_uid} return
-add rule inet {TABLE} output fib daddr type local return
-add rule inet {TABLE} output ip daddr != {{ {LOCAL_IPV4} }} tcp dport 443 redirect to :{PORT}
-add rule inet {TABLE} output ip6 daddr 2000::/3 tcp dport 443 redirect to :{PORT}
-"""
-
-
-def wait_for_proxy(proxy):
-    for _ in range(30):
-        if proxy.poll() is not None:
-            raise RuntimeError("tpws exited during startup.")
-        try:
-            for address in ("127.0.0.1", "::1"):
-                with socket.create_connection((address, PORT), timeout=0.15):
-                    pass
-            return
-        except OSError:
-            sleep(0.1)
-    raise RuntimeError("tpws could not open the local proxy.")
-
-
-def run_session():
-    import pwd
-
-    if nft("list", "table", "inet", TABLE, check=False).returncode == 0:
-        raise RuntimeError("The freedom nftables table already exists.")
-
-    stopping = False
-
-    def request_stop(*_):
-        nonlocal stopping
-        stopping = True
-
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, request_stop)
-
-    user = pwd.getpwnam("nobody")
-    with subprocess.Popen(
-        ["tpws", "--bind-addr=127.0.0.1", "--bind-addr=::1", f"--port={PORT}",
-         "--filter-l7=tls", "--tlsrec=midsld", "--split-pos=1,midsld", "--user=nobody"],
-        start_new_session=True,
-    ) as proxy:
-        applying = False
-        try:
-            wait_for_proxy(proxy)
-            if stopping:
-                return
-            applying = True
-            nft("-f", "-", rules=web_rules(user.pw_uid))
-            print("Freedom is active. Press Ctrl+C to stop.", flush=True)
-            while not stopping:
-                if proxy.poll() is not None:
-                    raise RuntimeError("tpws exited while redirection was active.")
-                sleep(0.25)
-        finally:
-            try:
-                if applying:
-                    result = nft("delete", "table", "inet", TABLE, check=False)
-                    if result.returncode and nft("list", "table", "inet", TABLE, check=False).returncode == 0:
-                        raise RuntimeError(result.stderr.strip())
-                    print("HTTPS redirection stopped.", flush=True)
-            finally:
-                if proxy.poll() is None:
-                    proxy.terminate()
-                    try:
-                        proxy.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proxy.kill()
-
-
 def elevation_command():
     if getattr(sys, "frozen", False):
         os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
@@ -295,23 +161,29 @@ def elevation_command():
     return [python, "-I", str(Path(__file__).resolve())]
 
 
-def run_linux_redirect():
-    import fcntl
+@contextmanager
+def route_lock():
+    if sys.platform == "win32":
+        directory = Path(os.environ["ProgramFiles"]) / "Freedom"
+        directory.mkdir(exist_ok=True)
+    else:
+        directory = Path("/run" if sys.platform == "linux" else "/var/run")
+    with (directory / "freedom.lock").open("a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
 
-    ensure_linux_dependencies()
-    if os.geteuid() != 0:
-        sudo = require_command("sudo")
-        os.execv(sudo, [sudo, "--", *elevation_command()])
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except PermissionError:
+                raise RuntimeError("Freedom is already running.") from None
+        else:
+            import fcntl
 
-    require_command("nft")
-    require_command("tpws")
-    os.environ["PATH"] = SYSTEM_PATH
-    with open("/run/freedom.lock", "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("Freedom is already running.") from None
-        run_session()
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Freedom is already running.") from None
+        yield
 
 
 def sing_box_config(proxy_only):
@@ -323,9 +195,12 @@ def sing_box_config(proxy_only):
             "address": ["198.18.0.1/30", "fdfe:dcba:9876::1/126"],
             "auto_route": True,
             "dns_mode": "disabled",
-            "route_address": ["0.0.0.0/1", "128.0.0.0/1", "2000::/3"],
-            "route_exclude_address": LOCAL_IPV4.split(", "),
+            # Cover both address families without replacing the existing default routes.
+            "route_address": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
         }
+        if sys.platform == "linux":
+            # Keep Freedom's policy routes separate from sing-box's default table and rule range.
+            inbound.update(strict_route=True, iproute2_table_index=18443, iproute2_rule_index=18443)
     return {
         "log": {"level": "warn"},
         "dns": {"servers": [{"type": "local", "tag": "system"}]},
@@ -334,7 +209,7 @@ def sing_box_config(proxy_only):
         "route": {
             "auto_detect_interface": not proxy_only,
             "default_domain_resolver": "system",
-            "rules": [{"network": "tcp", "port": 443, "action": "route-options", "tls_record_fragment": True}],
+            "rules": [{"network": "tcp", "action": "route-options", "tls_record_fragment": True}],
             "final": "direct",
         },
     }
@@ -382,9 +257,13 @@ def run_native_redirect():
                 raise RuntimeError("Freedom requires an administrator terminal to set up system routing.")
             return
     elif os.geteuid() != 0:
+        if sys.platform == "linux" and not shutil.which("sudo", path=SYSTEM_PATH):
+            install_linux_sudo()
         sudo = require_command("sudo")
         os.execv(sudo, [sudo, "--", *elevation_command()])
-    return run_sing_box(ensure_sing_box(privileged=True), sing_box_config(proxy_only=False))
+    backend = ensure_sing_box(privileged=True)
+    with route_lock():
+        return run_sing_box(backend, sing_box_config(proxy_only=False))
 
 
 def main():
@@ -406,8 +285,6 @@ def main():
                 os.environ["LD_LIBRARY_PATH"] = original
     if options.proxy_only:
         return run_sing_box(ensure_sing_box(), sing_box_config(proxy_only=True))
-    if sys.platform == "linux":
-        return run_linux_redirect()
     return run_native_redirect()
 
 

@@ -13,35 +13,28 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(freedom.elevation_command(), [freedom.sys.executable])
             self.assertEqual(freedom.os.environ["PYINSTALLER_RESET_ENVIRONMENT"], "1")
 
-    @patch("freedom.install_linux_packages")
-    @patch("freedom.install_tpws")
-    @patch("freedom.shutil.which", return_value=None)
-    @patch("freedom.os.geteuid", return_value=1000, create=True)
-    def test_linux_decline_starts_no_installation(self, uid, which, tpws, packages):
+    @patch("freedom.subprocess.run")
+    def test_linux_decline_starts_no_installation(self, run):
         with patch("freedom.sys.stdin") as stdin, patch("builtins.input", return_value="n"):
             stdin.isatty.return_value = True
             with self.assertRaisesRegex(RuntimeError, "Installation declined"):
-                freedom.ensure_linux_dependencies()
-        tpws.assert_not_called()
-        packages.assert_not_called()
+                freedom.install_linux_sudo()
+        run.assert_not_called()
 
-    @patch("freedom.install_linux_packages")
-    @patch("freedom.install_tpws")
-    @patch("freedom.shutil.which", side_effect=lambda name, **_: name if name == "sudo" else None)
-    @patch("freedom.os.geteuid", return_value=1000, create=True)
-    def test_linux_installs_only_missing_tools_after_approval(self, uid, which, tpws, packages):
+    @patch("freedom.subprocess.run")
+    @patch("freedom.shutil.which", side_effect=lambda name, **_: name if name in {"su", "apt-get"} else None)
+    def test_linux_installs_sudo_after_approval(self, which, run):
         with patch("freedom.sys.stdin") as stdin, patch("builtins.input", return_value="y") as ask:
             stdin.isatty.return_value = True
-            freedom.ensure_linux_dependencies()
+            freedom.install_linux_sudo()
         ask.assert_called_once()
-        packages.assert_called_once_with(["nftables"])
-        tpws.assert_called_once()
+        run.assert_called_once_with(["su", "-c", "apt-get update && apt-get install -y --no-install-recommends sudo", "root"], check=True)
 
     def test_noninteractive_installation_explains_how_to_approve(self):
         with patch("freedom.sys.stdin") as stdin, patch("builtins.input") as ask:
             stdin.isatty.return_value = False
             with self.assertRaisesRegex(RuntimeError, "interactive terminal"):
-                freedom.confirm_install(["tpws"])
+                freedom.confirm_install(["sing-box"])
         ask.assert_not_called()
 
     def test_existing_backend_does_not_prompt(self):

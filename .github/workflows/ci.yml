@@ -54,25 +54,4 @@ jobs:
       - name: Test Linux transparent redirection
         if: runner.os == 'Linux'
         shell: bash
-        run: |
-          if ! command -v nft >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends nftables
-          fi
-          sudo -n /usr/bin/python3 -I -c 'import runpy; runpy.run_path("freedom.py")["install_tpws"]()'
-          sudo unshare --net -- bash -s <<'CHECK'
-          set -euo pipefail
-          ip link set lo up
-          ./freedom.py &
-          proxy=$!
-          trap 'kill -TERM "$proxy" 2>/dev/null || true' EXIT
-          for attempt in {1..40}; do
-            if nft list table inet freedom >/dev/null 2>&1; then break; fi
-            kill -0 "$proxy"
-            sleep 0.1
-          done
-          nft list table inet freedom
-          kill -INT "$proxy"
-          wait "$proxy"
-          if nft list table inet freedom >/dev/null 2>&1; then exit 1; fi
-          CHECK
+        run: sudo -n unshare --net /usr/bin/env "FREEDOM_TEST_BACKEND=$FREEDOM_TEST_BACKEND" "$(command -v python)" tests/tun_smoke.py
