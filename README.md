@@ -1,34 +1,33 @@
 # Freedom
 
-`freedom.py` runs a local web proxy on Linux, macOS, and Windows. The same settings apply to all domains. Connectivity depends on the network and the destination.
-
-## Linux
-
-- Linux with IPv4 and IPv6 loopback, Python 3, `sudo`, and `nftables`.
-- [`tpws` from zapret](https://github.com/bol-van/zapret/tree/master/tpws), installed in a system executable directory such as `/usr/local/bin`.
-- An available local TCP port `18443`.
+Freedom redirects application traffic through a local backend on Linux, macOS, and Windows. TLS record fragmentation applies to outbound HTTPS over TCP port 443 across domains. Connectivity depends on the network and destination.
 
 ## Run
 
-```sh
-./freedom.py
-```
+Install Python 3.8 or newer and run the script from an interactive terminal.
 
-The script requests `sudo` to manage its `nftables` table and runs in the foreground. Press `Ctrl+C` to stop the proxy and remove its redirection rules.
-On Linux, this mode redirects outbound public HTTPS over TCP port 443.
+| OS | Command | Transparent backend |
+| --- | --- | --- |
+| Linux | `./freedom.py` | `nftables` and [tpws](https://github.com/bol-van/zapret/tree/master/tpws) |
+| macOS | `python3 freedom.py` | [sing-box](https://sing-box.sagernet.org/configuration/inbound/tun/) with a temporary TUN interface |
+| Windows | `py -3 freedom.py` | sing-box with a temporary TUN interface |
 
-## macOS and Windows
+The default mode requests administrator privileges and runs in the foreground. Press `Ctrl+C` in the running terminal to stop the backend and restore routing.
 
-Install Python 3 and Node.js 24 or newer, then install the [GreenTunnel](https://github.com/SadeghHayeri/GreenTunnel) dependency from this directory.
+Linux redirects public TCP connections on port 443. macOS and Windows temporarily route public addresses through the TUN interface. Other routed traffic is forwarded directly.
 
-```sh
-npm ci
-```
+## Dependency setup
 
-Run `python3 freedom.py` on macOS or `py -3 freedom.py` on Windows. The proxy listens on `127.0.0.1:18443` and uses the OS proxy setting for applications that honor it. Press `Ctrl+C` to stop and restore the proxy setting.
+Freedom lists missing tools and offers to install them. Enter `y` to approve.
 
-Add `--proxy-only` on any supported OS to configure an application manually. Use `http://127.0.0.1:18443` as its proxy.
+On Linux, `sudo` and `nftables` use the system package manager. Installing `sudo` from a regular account requires `su` or a root terminal. Freedom checks SHA-256 digests for downloaded `tpws` and sing-box releases. Automatic binary installs support x64 and ARM64.
+
+For unattended runs, install the dependencies before starting Freedom.
+
+## Manual proxy
+
+Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at `http://127.0.0.1:18443`.
 
 ## Continuous integration
 
-GitHub Actions checks local HTTP and HTTPS requests through the proxy on Linux, macOS, and Windows. Linux also checks that the transparent proxy starts and removes its `nftables` rules on stop.
+GitHub Actions checks installation prompts and local HTTP and HTTPS requests on Linux, macOS, and Windows. It also tests temporary redirection and route cleanup on each OS.
