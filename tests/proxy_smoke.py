@@ -1,9 +1,12 @@
+from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
 
@@ -32,12 +35,15 @@ def wait_for_listener(process):
     raise AssertionError("Freedom did not open its HTTP proxy.")
 
 
-def verify_request(origin_port, tunnel):
-    connection = http.client.HTTPConnection(*ADDRESS, timeout=5)
+def verify_request(origin_port, tls=None):
+    if tls is None:
+        connection = http.client.HTTPConnection(*ADDRESS, timeout=5)
+        path = f"http://127.0.0.1:{origin_port}/check"
+    else:
+        connection = http.client.HTTPSConnection(*ADDRESS, timeout=5, context=tls)
+        connection.set_tunnel("127.0.0.1", origin_port)
+        path = "/check"
     try:
-        if tunnel:
-            connection.set_tunnel("127.0.0.1", origin_port)
-        path = "/check" if tunnel else f"http://127.0.0.1:{origin_port}/check"
         connection.request("GET", path)
         response = connection.getresponse()
         assert response.status == 200, response.status
@@ -46,17 +52,44 @@ def verify_request(origin_port, tunnel):
         connection.close()
 
 
-def main():
+def tls_contexts(directory):
+    certificate = Path(directory) / "origin.pem"
+    key = Path(directory) / "origin-key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+         "-keyout", str(key), "-out", str(certificate)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(certificate, key)
+    return server, ssl.create_default_context(cafile=certificate)
+
+
+@contextmanager
+def serve_origin(tls=None):
     with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as origin:
+        if tls is not None:
+            origin.socket = tls.wrap_socket(origin.socket, server_side=True)
         server = Thread(target=origin.serve_forever, daemon=True)
         server.start()
         try:
+            yield origin.server_port
+        finally:
+            origin.shutdown()
+            server.join()
+
+
+def main():
+    with TemporaryDirectory() as directory:
+        server_tls, client_tls = tls_contexts(directory)
+        with serve_origin() as http_port, serve_origin(server_tls) as https_port:
             proxy = subprocess.Popen([sys.executable, str(SCRIPT), "--proxy-only"])
             try:
                 wait_for_listener(proxy)
-                verify_request(origin.server_port, tunnel=False)
-                verify_request(origin.server_port, tunnel=True)
-                print("HTTP forwarding and CONNECT passed.")
+                verify_request(http_port)
+                verify_request(https_port, tls=client_tls)
+                print("HTTP and HTTPS proxy requests passed.")
             finally:
                 if proxy.poll() is None:
                     if sys.platform == "win32":
@@ -64,9 +97,6 @@ def main():
                     else:
                         proxy.terminate()
                     proxy.wait(timeout=5)
-        finally:
-            origin.shutdown()
-            server.join()
 
     with socket.socket() as probe:
         probe.settimeout(1)

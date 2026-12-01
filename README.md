@@ -31,4 +31,4 @@ Add `--proxy-only` on any supported OS to configure an application manually. Use
 
 ## Continuous integration
 
-GitHub Actions checks HTTP forwarding and CONNECT tunnels on Linux, macOS, and Windows. Linux also checks that the transparent proxy starts and removes its `nftables` rules on stop.
+GitHub Actions checks local HTTP and HTTPS requests through the proxy on Linux, macOS, and Windows. Linux also checks that the transparent proxy starts and removes its `nftables` rules on stop.

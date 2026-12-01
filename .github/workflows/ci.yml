@@ -29,7 +29,9 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: python -m py_compile freedom.py
       - run: python freedom.py --help
-      - run: python tests/proxy_smoke.py
+      - name: Test HTTP and HTTPS proxying
+        shell: bash
+        run: python tests/proxy_smoke.py
       - name: Test Linux transparent redirection
         if: runner.os == 'Linux'
         shell: bash
