@@ -50,7 +50,7 @@ Freedom can start a relay automatically from a trusted [sing-box JSON profile](h
 
 Place the profile at `/etc/freedom/spotify-relay.json` on Linux or macOS, with the file and directories writable only by root. On Windows, use `%ProgramFiles%\Freedom\spotify-relay.json` in an administrator-protected directory. Freedom reads it when started normally. To select a profile for one run, use `./freedom.py --spotify-relay /path/to/relay.json`, or pass the same option to the standalone executable.
 
-While Freedom runs with a profile, it periodically checks Spotify over the current direct route. After two failed checks it starts the relay and waits for Spotify to respond through it before sending Spotify Desktop TCP traffic there. The relay runs in the foreground session and stops with Freedom. Ordinary routing can continue while the relay starts or retries.
+While Freedom runs with a profile, it periodically checks Spotify over the current direct route. After two failed checks it starts the relay and waits for Spotify to respond through it before sending Spotify Desktop TCP traffic there. Freedom keeps that route for the session and checks the direct connection again if a relay process exits. The relay stops with Freedom. Ordinary routing can continue while the relay starts or retries.
 
 If the profile needs a separate foreground program, add a top-level `bootstrap` array with the executable's absolute path followed by its arguments. Freedom starts that program with the relay and stops both at the end of the session.
 

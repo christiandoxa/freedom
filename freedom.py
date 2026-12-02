@@ -439,26 +439,12 @@ class SpotifyRelay:
             self.next_probe = monotonic() + 20
             self.active = False
             self.failures = 0
-        if monotonic() < self.next_probe:
+        if self.active or monotonic() < self.next_probe:
             return
         self.next_probe = monotonic() + 4
-        if self.active:
-            if self.reachable("relay"):
-                self.failures = 0
-                self.next_probe = monotonic() + 60
-            else:
-                self.failures += 1
-                self.next_probe = monotonic() + 15
-                if self.failures >= 3 and self.set_mode("Rule"):
-                    self.close()
-                    self.active = False
-                    self.failures = 0
-                    print("Spotify relay lost connectivity. Checking the direct connection again.", flush=True)
-            return
         if self.process is not None:
             if self.reachable("relay") and self.process.poll() is None and self.set_mode("SpotifyRelay"):
                 self.active = True
-                self.next_probe = monotonic() + 60
                 print("Spotify relay is ready. Spotify Desktop now uses it.", flush=True)
             elif monotonic() >= self.startup_deadline:
                 self.close()

@@ -57,7 +57,7 @@ class DependencyTests(unittest.TestCase):
 
         bootstrap, process = Mock(), Mock()
         bootstrap.poll.return_value = process.poll.return_value = None
-        with patch.object(relay, "reachable", side_effect=[True, False, False, False, True, False, False, False]), patch.object(
+        with patch.object(relay, "reachable", side_effect=[True, False, False, False, True]) as reachable, patch.object(
             relay, "set_mode", return_value=True
         ) as set_mode, patch("freedom.subprocess.Popen", side_effect=[bootstrap, process]) as popen, patch("freedom.stop_child") as stop:
             def tick():
@@ -78,8 +78,8 @@ class DependencyTests(unittest.TestCase):
             self.assertTrue(relay.active)
             tick()
             self.assertTrue(relay.active)
-            tick()
-            self.assertTrue(relay.active)
+            self.assertEqual(reachable.call_count, 5)
+            bootstrap.poll.return_value = 1
             tick()
             self.assertFalse(relay.active)
             self.assertEqual(set_mode.call_args_list, [call("SpotifyRelay"), call("Rule")])
