@@ -19,6 +19,8 @@ from proxy_smoke import BODY, SCRIPT, serve_origin, tls_contexts
 
 TEST_IPS = ("198.19.0.2", "2001:db8:121::2")
 TEST_ROUTES = [f"{ip}/{ip_address(ip).max_prefixlen}" for ip in TEST_IPS]
+BYPASS_IPS = ("10.55.31.2", "fd30:fcad::2", "203.0.113.9")
+BYPASS_ROUTES = [f"{ip}/{ip_address(ip).max_prefixlen}" for ip in BYPASS_IPS]
 HTTP_PORT = 8080
 TLS_PORT = 8443
 UDP_PORT = 53535
@@ -99,13 +101,13 @@ def main():
     with TemporaryDirectory() as directory:
         server_tls, client_tls = tls_contexts(directory)
         with serve_origin() as http_port, serve_origin(server_tls) as tls_port, serve_udp() as udp_port:
-            config = application["sing_box_config"](proxy_only=False)
+            config = application["sing_box_config"](proxy_only=False, system_routes=[BYPASS_ROUTES[-1]])
             path = Path(directory) / "config.json"
             path.write_text(json.dumps(config), encoding="utf-8")
             subprocess.run([executable, "check", "-c", str(path)], check=True, timeout=10)
 
             # Limit the routed destinations to test networks on the hosted runner.
-            config["inbounds"][0]["route_address"] = TEST_ROUTES
+            config["inbounds"][0]["route_address"] = TEST_ROUTES + BYPASS_ROUTES
             config["route"]["auto_detect_interface"] = False
             for network, external, origin in [("tcp", HTTP_PORT, http_port), ("tcp", TLS_PORT, tls_port), ("udp", UDP_PORT, udp_port)]:
                 config["route"]["rules"].append({
@@ -114,11 +116,14 @@ def main():
                 })
             path.write_text(json.dumps(config), encoding="utf-8")
             baseline = route_devices()
+            bypass_before = [route_device(ip, prefix) for ip, prefix in zip(BYPASS_IPS, BYPASS_ROUTES)]
             group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
             command = [sys.executable, str(Path(__file__).resolve()), executable, str(path)]
             process = subprocess.Popen(command, **group)
             try:
                 wait_for_routes(process, baseline)
+                bypass_during = [route_device(ip, prefix) for ip, prefix in zip(BYPASS_IPS, BYPASS_ROUTES)]
+                assert bypass_during == bypass_before, "Freedom redirected a private or preserved route."
                 for address in TEST_IPS:
                     verify_http(address, HTTP_PORT)
                     verify_http(address, TLS_PORT, client_tls)
@@ -128,7 +133,7 @@ def main():
                     process.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
                 assert process.wait(timeout=20) == 0, "The tunnel backend failed during shutdown."
             assert route_devices() == baseline, "Freedom left a test route behind."
-    print("IPv4 and IPv6 HTTP, TLS, and UDP forwarding and route restoration passed.")
+    print("IPv4 and IPv6 forwarding, private and system route bypass, and route restoration passed.")
 
 
 if __name__ == "__main__":
