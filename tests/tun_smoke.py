@@ -106,6 +106,14 @@ def main():
             path.write_text(json.dumps(config), encoding="utf-8")
             subprocess.run([executable, "check", "-c", str(path)], check=True, timeout=10)
 
+            relay = application["SpotifyRelay"]({"outbounds": [{"type": "direct", "tag": "direct"}]})
+            managed = application["sing_box_config"](proxy_only=False, spotify_proxy=relay.proxy)
+            relay.configure(managed)
+            for name, settings in (("managed", managed), ("relay", relay.config)):
+                candidate = Path(directory) / f"{name}.json"
+                candidate.write_text(json.dumps(settings), encoding="utf-8")
+                subprocess.run([executable, "check", "-c", str(candidate)], check=True, timeout=10)
+
             # Limit the routed destinations to test networks on the hosted runner.
             config["inbounds"][0]["route_address"] = TEST_ROUTES + BYPASS_ROUTES
             config["route"]["auto_detect_interface"] = False

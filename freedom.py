@@ -2,23 +2,26 @@
 """Temporarily route outbound traffic on Linux, macOS, or Windows."""
 
 import argparse
+from base64 import b64encode
 from contextlib import contextmanager
 import ctypes
 import hashlib
-from http.client import IncompleteRead
+from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
 from ipaddress import ip_network
 import json
 import os
 from pathlib import Path
 import platform
+from secrets import token_hex
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from time import sleep
+from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
@@ -38,6 +41,10 @@ SING_BOX_SHA256 = {
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
 LINUX_ROUTE_TABLE = 18443
+SPOTIFY_PROBES = (
+    ("apresolve.spotify.com", "/?type=accesspoint&type=dealer&type=spclient"),
+    ("spclient.wg.spotify.com", "/"),
+)
 LOCAL_NETWORKS = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
@@ -306,7 +313,165 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
     return config
 
 
-def run_sing_box(executable, config):
+def read_spotify_relay(profile=None):
+    if profile is None:
+        directory = Path(os.environ["ProgramFiles"]) / "Freedom" if sys.platform == "win32" else Path("/etc/freedom")
+        path = directory / "spotify-relay.json"
+    else:
+        path = profile
+    try:
+        path = path.resolve(strict=True)
+    except FileNotFoundError:
+        if profile is None:
+            return None
+        raise RuntimeError("Spotify relay profile was not found.") from None
+    if profile is None and sys.platform != "win32":
+        for item in (path, *path.parents):
+            info = item.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError("The default Spotify relay profile and its directories must be writable only by root.")
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise RuntimeError("Could not read the Spotify relay JSON profile.") from None
+    if (not isinstance(config, dict) or not isinstance(config.get("route", {}), dict)
+            or not (config.get("outbounds") or config.get("endpoints"))):
+        raise RuntimeError("The Spotify relay profile needs a sing-box outbound or endpoint.")
+    return config
+
+
+def stop_sing_box(process, timeout=None):
+    if process.poll() is None:
+        try:
+            process.send_signal(signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM)
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+class SpotifyRelay:
+    def __init__(self, config):
+        with socket.socket() as control, socket.socket() as probe, socket.socket() as relay:
+            for listener in (control, probe, relay):
+                listener.bind(("127.0.0.1", 0))
+            self.control_port, self.probe_port, self.relay_port = (
+                listener.getsockname()[1] for listener in (control, probe, relay)
+            )
+        self.secret = token_hex(24)
+        self.proxy = parse_spotify_proxy(f"socks5://127.0.0.1:{self.relay_port}")
+        self.config = config
+        self.config["inbounds"] = [{
+            "type": "socks", "tag": "spotify-relay", "listen": "127.0.0.1", "listen_port": self.relay_port,
+            "users": [{"username": "freedom", "password": self.secret}],
+        }]
+        self.config.setdefault("route", {}).setdefault("auto_detect_interface", True)
+        self.process = None
+        self.next_probe = monotonic() + 2
+        self.startup_deadline = 0
+        self.failures = 0
+        self.active = False
+
+    def configure(self, config):
+        config["experimental"] = {"clash_api": {
+            "external_controller": f"127.0.0.1:{self.control_port}", "secret": self.secret, "default_mode": "Rule",
+        }}
+        config["inbounds"].append({
+            "type": "http", "tag": "spotify-check", "listen": "127.0.0.1", "listen_port": self.probe_port,
+            "users": [{"username": route, "password": self.secret} for route in ("direct", "relay")],
+        })
+        rules = config["route"]["rules"]
+        rules[0]["clash_mode"] = "SpotifyRelay"
+        rules.insert(0, {"inbound": "spotify-check", "auth_user": "relay", "action": "route", "outbound": "spotify-proxy"})
+        config["outbounds"][-1].update(username="freedom", password=self.secret)
+
+    def reachable(self, route):
+        auth = b64encode(f"{route}:{self.secret}".encode()).decode()
+        for host, path in SPOTIFY_PROBES:
+            connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=4)
+            try:
+                connection.set_tunnel(host, 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+                connection.request("GET", path, headers={"Connection": "close"})
+                status = connection.getresponse().status
+                if (path != "/" and status != 200) or (path == "/" and not 200 <= status < 500):
+                    return False
+            except (OSError, HTTPException):
+                return False
+            finally:
+                connection.close()
+        return True
+
+    def set_mode(self, mode):
+        connection = HTTPConnection("127.0.0.1", self.control_port, timeout=2)
+        try:
+            connection.request("PATCH", "/configs", body=json.dumps({"mode": mode}), headers={
+                "Authorization": f"Bearer {self.secret}", "Content-Type": "application/json",
+            })
+            return connection.getresponse().status == 204
+        except (OSError, HTTPException):
+            return False
+        finally:
+            connection.close()
+
+    def update(self, executable, path, group):
+        if self.process is not None and self.process.poll() is not None:
+            if self.active and not self.set_mode("Rule"):
+                return
+            print("Spotify relay stopped. Continuing with the direct connection.", flush=True)
+            self.next_probe = monotonic() + 20
+            self.process = None
+            self.active = False
+            self.failures = 0
+        if monotonic() < self.next_probe:
+            return
+        self.next_probe = monotonic() + 4
+        if self.active:
+            if self.reachable("relay"):
+                self.failures = 0
+                self.next_probe = monotonic() + 20
+            else:
+                self.failures += 1
+                if self.failures >= 2 and self.set_mode("Rule"):
+                    self.close()
+                    self.active = False
+                    self.failures = 0
+                    print("Spotify relay lost connectivity. Checking the direct connection again.", flush=True)
+            return
+        if self.process is not None:
+            if self.reachable("relay") and self.process.poll() is None and self.set_mode("SpotifyRelay"):
+                self.active = True
+                self.next_probe = monotonic() + 20
+                print("Spotify relay is ready. Spotify Desktop now uses it.", flush=True)
+            elif monotonic() >= self.startup_deadline:
+                self.close()
+                self.next_probe = monotonic() + 20
+                print("Spotify relay did not become ready. Continuing with the direct connection.", flush=True)
+            return
+        if self.reachable("direct"):
+            self.failures = 0
+            self.next_probe = monotonic() + 20
+            return
+        self.failures += 1
+        if self.failures >= 2:
+            self.failures = 0
+            self.startup_deadline = monotonic() + 150
+            print("Spotify's direct connection failed. Starting the configured relay.", flush=True)
+            try:
+                self.process = subprocess.Popen(
+                    [executable, "run", "-c", str(path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **group,
+                )
+            except OSError:
+                self.next_probe = monotonic() + 20
+                print("Could not start the Spotify relay. Continuing with the direct connection.", flush=True)
+
+    def close(self):
+        if self.process is not None:
+            stop_sing_box(self.process, timeout=8)
+            self.process = None
+
+
+def run_sing_box(executable, config, relay=None):
     windows = sys.platform == "win32"
     stopping = False
 
@@ -320,23 +485,35 @@ def run_sing_box(executable, config):
     try:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
+            relay_path = Path(directory) / "spotify-relay.json"
+            if relay is not None:
+                relay_path.write_text(json.dumps(relay.config), encoding="utf-8")
             path.write_text(json.dumps(config), encoding="utf-8")
             if stopping:
                 return 130
             print("Starting Freedom. Press Ctrl+C to stop.", flush=True)
             with subprocess.Popen([executable, "run", "-c", str(path)], **group) as backend:
-                while not stopping and backend.poll() is None:
-                    sleep(0.2)
-                if stopping and backend.poll() is None:
-                    backend.send_signal(signal.CTRL_BREAK_EVENT if windows else signal.SIGTERM)
+                try:
+                    while not stopping and backend.poll() is None:
+                        if relay is not None:
+                            relay.update(executable, relay_path, group)
+                        sleep(0.2)
+                finally:
+                    try:
+                        stop_sing_box(backend)
+                    finally:
+                        if relay is not None:
+                            relay.close()
                 return backend.wait()
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
 
 
-def run_native_redirect(spotify_proxy=None, tls_mode="records"):
+def run_native_redirect(spotify_proxy=None, tls_mode="records", relay_profile=None):
     flags = ["--spotify-proxy", spotify_proxy.geturl()] if spotify_proxy else []
+    if relay_profile is not None:
+        flags.extend(["--spotify-relay", str(relay_profile.absolute())])
     if tls_mode != "records":
         flags.extend(["--tls-mode", tls_mode])
     if sys.platform == "win32":
@@ -357,7 +534,12 @@ def run_native_redirect(spotify_proxy=None, tls_mode="records"):
         os.execv(sudo, [sudo, "--", *elevation_command(*flags)])
     backend = ensure_sing_box(privileged=True)
     with route_lock():
-        return run_sing_box(backend, sing_box_config(False, spotify_proxy, tls_mode, existing_route_prefixes()))
+        settings = read_spotify_relay(relay_profile) if spotify_proxy is None else None
+        relay = SpotifyRelay(settings) if settings is not None else None
+        config = sing_box_config(False, relay.proxy if relay is not None else spotify_proxy, tls_mode, existing_route_prefixes())
+        if relay is not None:
+            relay.configure(config)
+        return run_sing_box(backend, config, relay)
 
 
 def main():
@@ -366,6 +548,8 @@ def main():
     mode.add_argument("--proxy-only", action="store_true", help="Run the HTTP proxy for manual client configuration.")
     mode.add_argument("--spotify-proxy", type=parse_spotify_proxy, metavar="URL",
                       help="Route Spotify Desktop TCP traffic through an HTTPS or local SOCKS5 proxy.")
+    mode.add_argument("--spotify-relay", type=Path, metavar="FILE",
+                      help="Start a configured sing-box relay when Spotify cannot connect directly.")
     parser.add_argument("--tls-mode", choices=("records", "packets", "direct"), default="records",
                         help="Use TLS record or TCP packet fragmentation, or forward TLS directly (default: records).")
     options = parser.parse_args()
@@ -384,7 +568,7 @@ def main():
                 os.environ["LD_LIBRARY_PATH"] = original
     if options.proxy_only:
         return run_sing_box(ensure_sing_box(), sing_box_config(proxy_only=True, tls_mode=options.tls_mode))
-    return run_native_redirect(options.spotify_proxy, options.tls_mode)
+    return run_native_redirect(options.spotify_proxy, options.tls_mode, options.spotify_relay)
 
 
 if __name__ == "__main__":
