@@ -54,6 +54,8 @@ While Freedom runs with a profile, it periodically checks Spotify over the curre
 
 If the profile needs a separate foreground program, add a top-level `bootstrap` array with the executable's absolute path followed by its arguments. Freedom starts that program with the relay and stops both at the end of the session.
 
+Add the absolute paths of relay transport executables to `bootstrap_bypass` if they need intact TLS handshakes. Freedom applies this only to TCP connections from those executables.
+
 Use `--spotify-proxy URL` with a trusted proxy that can reach Spotify. Freedom sends Spotify Desktop TCP connections through that proxy with TLS handshakes intact. The HTTPS proxy must support CONNECT and present a trusted certificate. A SOCKS5 proxy must listen on `127.0.0.1`.
 
 ```sh

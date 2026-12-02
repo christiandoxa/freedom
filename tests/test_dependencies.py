@@ -41,16 +41,19 @@ class DependencyTests(unittest.TestCase):
 
     def test_spotify_relay_is_started_only_after_failure_and_selected_after_readiness(self):
         settings = {"outbounds": [{"type": "direct", "tag": "direct"}], "bootstrap": ["/opt/relay/bootstrap"]}
+        settings["bootstrap_bypass"] = ["/opt/relay/transport"]
         relay = freedom.SpotifyRelay(settings)
         config = freedom.sing_box_config(False, relay.proxy, tls_mode="direct")
         relay.configure(config)
-        probe_rule, spotify_rule, *_ = config["route"]["rules"]
+        probe_rule, spotify_rule, transport_rule = config["route"]["rules"]
         self.assertEqual(probe_rule["auth_user"], "relay")
         self.assertEqual(spotify_rule["clash_mode"], "SpotifyRelay")
         self.assertIn("spotify", spotify_rule["process_name"])
+        self.assertEqual((transport_rule["process_path"], transport_rule["outbound"]), (["/opt/relay/transport"], "direct"))
         self.assertEqual(config["route"]["final"], "direct")
         self.assertEqual(config["outbounds"][-1]["password"], relay.config["inbounds"][0]["users"][0]["password"])
         self.assertNotIn("bootstrap", relay.config)
+        self.assertNotIn("bootstrap_bypass", relay.config)
 
         bootstrap, process = Mock(), Mock()
         bootstrap.poll.return_value = process.poll.return_value = None

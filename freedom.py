@@ -344,6 +344,9 @@ def read_spotify_relay(profile=None):
                 or not Path(command[0]).is_absolute()
                 or (sys.platform == "win32" and Path(command[0]).suffix.lower() != ".exe")):
             raise RuntimeError("Relay bootstrap must be an argument list starting with an absolute executable path.")
+    paths = config.get("bootstrap_bypass", [])
+    if not isinstance(paths, list) or not all(isinstance(path, str) and Path(path).is_absolute() for path in paths):
+        raise RuntimeError("Relay bootstrap bypass entries must be absolute executable paths.")
     return config
 
 
@@ -369,6 +372,7 @@ class SpotifyRelay:
         self.proxy = parse_spotify_proxy(f"socks5://127.0.0.1:{self.relay_port}")
         self.config = config
         self.bootstrap_command = self.config.pop("bootstrap", None)
+        self.bootstrap_bypass = self.config.pop("bootstrap_bypass", [])
         self.config["inbounds"] = [{
             "type": "socks", "tag": "spotify-relay", "listen": "127.0.0.1", "listen_port": self.relay_port,
             "users": [{"username": "freedom", "password": self.secret}],
@@ -392,6 +396,8 @@ class SpotifyRelay:
         rules = config["route"]["rules"]
         rules[0]["clash_mode"] = "SpotifyRelay"
         rules.insert(0, {"inbound": "spotify-check", "auth_user": "relay", "action": "route", "outbound": "spotify-proxy"})
+        if self.bootstrap_bypass:
+            rules.insert(2, {"network": "tcp", "process_path": self.bootstrap_bypass, "action": "route", "outbound": "direct"})
         config["outbounds"][-1].update(username="freedom", password=self.secret)
 
     def reachable(self, route):
@@ -465,7 +471,7 @@ class SpotifyRelay:
         self.failures += 1
         if self.failures >= 2:
             self.failures = 0
-            self.startup_deadline = monotonic() + 150
+            self.startup_deadline = monotonic() + 240
             print("Spotify's direct connection failed. Starting the configured relay.", flush=True)
             options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
