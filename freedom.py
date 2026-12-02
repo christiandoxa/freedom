@@ -403,7 +403,7 @@ class SpotifyRelay:
     def reachable(self, route):
         auth = b64encode(f"{route}:{self.secret}".encode()).decode()
         for host, path in SPOTIFY_PROBES:
-            connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=4)
+            connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=4 if route == "direct" else 6)
             try:
                 connection.set_tunnel(host, 443, headers={"Proxy-Authorization": f"Basic {auth}"})
                 connection.request("GET", path, headers={"Connection": "close"})
@@ -445,10 +445,11 @@ class SpotifyRelay:
         if self.active:
             if self.reachable("relay"):
                 self.failures = 0
-                self.next_probe = monotonic() + 20
+                self.next_probe = monotonic() + 60
             else:
                 self.failures += 1
-                if self.failures >= 2 and self.set_mode("Rule"):
+                self.next_probe = monotonic() + 15
+                if self.failures >= 3 and self.set_mode("Rule"):
                     self.close()
                     self.active = False
                     self.failures = 0
@@ -457,7 +458,7 @@ class SpotifyRelay:
         if self.process is not None:
             if self.reachable("relay") and self.process.poll() is None and self.set_mode("SpotifyRelay"):
                 self.active = True
-                self.next_probe = monotonic() + 20
+                self.next_probe = monotonic() + 60
                 print("Spotify relay is ready. Spotify Desktop now uses it.", flush=True)
             elif monotonic() >= self.startup_deadline:
                 self.close()
