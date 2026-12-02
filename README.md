@@ -46,7 +46,7 @@ Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at 
 
 ## Spotify Desktop proxy
 
-Use `--spotify-proxy URL` with a trusted proxy that can reach Spotify. Freedom sends Spotify Desktop TCP connections through that proxy. The HTTPS proxy must support CONNECT and present a trusted certificate. A SOCKS5 proxy must listen on `127.0.0.1`.
+Use `--spotify-proxy URL` with a trusted proxy that can reach Spotify. Freedom sends Spotify Desktop TCP connections through that proxy with TLS handshakes intact. The HTTPS proxy must support CONNECT and present a trusted certificate. A SOCKS5 proxy must listen on `127.0.0.1`.
 
 ```sh
 ./freedom.py --spotify-proxy https://proxy.example:443

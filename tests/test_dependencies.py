@@ -27,13 +27,15 @@ class DependencyTests(unittest.TestCase):
                 self.assertEqual(rule["network"], "tcp")
                 self.assertIn("spotify", rule["process_name"])
                 self.assertEqual(rule["outbound"], outbound["tag"])
+                self.assertNotIn("tls_record_fragment", rule)
+                self.assertNotIn("tls_fragment", rule)
                 self.assertEqual((outbound["type"], outbound["server_port"]), (protocol, port))
                 if protocol == "http":
                     self.assertEqual(outbound["tls"], {"enabled": True, "server_name": "proxy.example"})
 
     def test_spotify_proxy_rejects_untrusted_url_forms(self):
         for url in ("http://proxy.example:80", "socks5://proxy.example:443", "https://user@proxy.example",
-                    "socks5://127.0.0.1", "https://proxy.example:0", "https://proxy.example:99999"):
+                    "socks5://127.0.0.1", "https://proxy.example:", "https://proxy.example:0", "https://proxy.example:99999"):
             with self.subTest(url=url), self.assertRaises(ArgumentTypeError):
                 freedom.parse_spotify_proxy(url)
 

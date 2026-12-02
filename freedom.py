@@ -251,7 +251,7 @@ def parse_spotify_proxy(value):
         port = endpoint.port
     except ValueError:
         raise argparse.ArgumentTypeError(message) from None
-    if (any(character.isspace() for character in value) or not endpoint.hostname or port == 0
+    if (any(character.isspace() for character in value) or not endpoint.hostname or port == 0 or endpoint.netloc.endswith(":")
             or endpoint.username is not None or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment):
         raise argparse.ArgumentTypeError(message)
     if endpoint.scheme == "https" or (endpoint.scheme == "socks5" and endpoint.hostname == "127.0.0.1" and port):
