@@ -46,11 +46,13 @@ Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at 
 
 ## Spotify Desktop proxy
 
-Freedom can start a relay automatically from a trusted [sing-box JSON profile](https://sing-box.sagernet.org/configuration/). Configure an outbound or endpoint that can reach Spotify and use absolute paths for any files it needs. Freedom supplies the profile with an authenticated loopback SOCKS listener and runs it with administrator privileges.
+Freedom can start a relay automatically from a trusted [sing-box JSON profile](https://sing-box.sagernet.org/configuration/). Configure an outbound or endpoint that can reach Spotify and set `route.final` to its tag. Use absolute paths for any files the profile needs. Freedom supplies an authenticated loopback SOCKS listener and runs the profile with administrator privileges.
 
 Place the profile at `/etc/freedom/spotify-relay.json` on Linux or macOS, with the file and directories writable only by root. On Windows, use `%ProgramFiles%\Freedom\spotify-relay.json` in an administrator-protected directory. Freedom reads it when started normally. To select a profile for one run, use `./freedom.py --spotify-relay /path/to/relay.json`, or pass the same option to the standalone executable.
 
 While Freedom runs with a profile, it periodically checks Spotify over the current direct route. After two failed checks it starts the relay and waits for Spotify to respond through it before sending Spotify Desktop TCP traffic there. The relay runs in the foreground session and stops with Freedom. Ordinary routing can continue while the relay starts or retries.
+
+If the profile needs a separate foreground program, add a top-level `bootstrap` array with the executable's absolute path followed by its arguments. Freedom starts that program with the relay and stops both at the end of the session.
 
 Use `--spotify-proxy URL` with a trusted proxy that can reach Spotify. Freedom sends Spotify Desktop TCP connections through that proxy with TLS handshakes intact. The HTTPS proxy must support CONNECT and present a trusted certificate. A SOCKS5 proxy must listen on `127.0.0.1`.
 

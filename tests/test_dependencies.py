@@ -4,7 +4,7 @@ from ipaddress import ip_address, ip_network
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import URLError
 
 import freedom
@@ -40,7 +40,8 @@ class DependencyTests(unittest.TestCase):
                 freedom.parse_spotify_proxy(url)
 
     def test_spotify_relay_is_started_only_after_failure_and_selected_after_readiness(self):
-        relay = freedom.SpotifyRelay({"outbounds": [{"type": "direct", "tag": "direct"}]})
+        settings = {"outbounds": [{"type": "direct", "tag": "direct"}], "bootstrap": ["/opt/relay/bootstrap"]}
+        relay = freedom.SpotifyRelay(settings)
         config = freedom.sing_box_config(False, relay.proxy, tls_mode="direct")
         relay.configure(config)
         probe_rule, spotify_rule, *_ = config["route"]["rules"]
@@ -49,12 +50,13 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("spotify", spotify_rule["process_name"])
         self.assertEqual(config["route"]["final"], "direct")
         self.assertEqual(config["outbounds"][-1]["password"], relay.config["inbounds"][0]["users"][0]["password"])
+        self.assertNotIn("bootstrap", relay.config)
 
+        bootstrap, process = Mock(), Mock()
+        bootstrap.poll.return_value = process.poll.return_value = None
         with patch.object(relay, "reachable", side_effect=[True, False, False, False, True, False, False]), patch.object(
             relay, "set_mode", return_value=True
-        ) as set_mode, patch("freedom.subprocess.Popen") as popen, patch("freedom.stop_sing_box") as stop:
-            process = popen.return_value
-            process.poll.return_value = None
+        ) as set_mode, patch("freedom.subprocess.Popen", side_effect=[bootstrap, process]) as popen, patch("freedom.stop_child") as stop:
             def tick():
                 relay.next_probe = 0
                 relay.update("sing-box", Path("relay.json"), {})
@@ -63,7 +65,9 @@ class DependencyTests(unittest.TestCase):
                 tick()
                 popen.assert_not_called()
             tick()
-            popen.assert_called_once()
+            self.assertEqual([entry.args[0] for entry in popen.call_args_list], [
+                ["/opt/relay/bootstrap"], ["sing-box", "run", "-c", "relay.json"],
+            ])
             tick()
             set_mode.assert_not_called()
             tick()
@@ -74,7 +78,7 @@ class DependencyTests(unittest.TestCase):
             tick()
             self.assertFalse(relay.active)
             self.assertEqual(set_mode.call_args_list, [call("SpotifyRelay"), call("Rule")])
-            stop.assert_called_once_with(process, timeout=8)
+            self.assertEqual(stop.call_args_list, [call(process, timeout=8), call(bootstrap, timeout=8)])
 
     def test_tls_modes_select_only_one_fragmentation_method(self):
         for mode, option in (("records", "tls_record_fragment"), ("packets", "tls_fragment"), ("direct", None)):

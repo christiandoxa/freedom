@@ -337,10 +337,17 @@ def read_spotify_relay(profile=None):
     if (not isinstance(config, dict) or not isinstance(config.get("route", {}), dict)
             or not (config.get("outbounds") or config.get("endpoints"))):
         raise RuntimeError("The Spotify relay profile needs a sing-box outbound or endpoint.")
+    if "bootstrap" in config:
+        command = config["bootstrap"]
+        if (not isinstance(command, list) or not command
+                or not all(isinstance(argument, str) and "\x00" not in argument for argument in command)
+                or not Path(command[0]).is_absolute()
+                or (sys.platform == "win32" and Path(command[0]).suffix.lower() != ".exe")):
+            raise RuntimeError("Relay bootstrap must be an argument list starting with an absolute executable path.")
     return config
 
 
-def stop_sing_box(process, timeout=None):
+def stop_child(process, timeout=None):
     if process.poll() is None:
         try:
             process.send_signal(signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM)
@@ -361,11 +368,13 @@ class SpotifyRelay:
         self.secret = token_hex(24)
         self.proxy = parse_spotify_proxy(f"socks5://127.0.0.1:{self.relay_port}")
         self.config = config
+        self.bootstrap_command = self.config.pop("bootstrap", None)
         self.config["inbounds"] = [{
             "type": "socks", "tag": "spotify-relay", "listen": "127.0.0.1", "listen_port": self.relay_port,
             "users": [{"username": "freedom", "password": self.secret}],
         }]
         self.config.setdefault("route", {}).setdefault("auto_detect_interface", True)
+        self.bootstrap = None
         self.process = None
         self.next_probe = monotonic() + 2
         self.startup_deadline = 0
@@ -414,12 +423,14 @@ class SpotifyRelay:
             connection.close()
 
     def update(self, executable, path, group):
-        if self.process is not None and self.process.poll() is not None:
+        if self.process is not None and (
+            self.process.poll() is not None or (self.bootstrap is not None and self.bootstrap.poll() is not None)
+        ):
             if self.active and not self.set_mode("Rule"):
                 return
+            self.close()
             print("Spotify relay stopped. Continuing with the direct connection.", flush=True)
             self.next_probe = monotonic() + 20
-            self.process = None
             self.active = False
             self.failures = 0
         if monotonic() < self.next_probe:
@@ -456,19 +467,25 @@ class SpotifyRelay:
             self.failures = 0
             self.startup_deadline = monotonic() + 150
             print("Spotify's direct connection failed. Starting the configured relay.", flush=True)
+            options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                self.process = subprocess.Popen(
-                    [executable, "run", "-c", str(path)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **group,
-                )
+                if self.bootstrap_command:
+                    self.bootstrap = subprocess.Popen(self.bootstrap_command, **options)
+                self.process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
             except OSError:
+                self.close()
                 self.next_probe = monotonic() + 20
                 print("Could not start the Spotify relay. Continuing with the direct connection.", flush=True)
 
     def close(self):
-        if self.process is not None:
-            stop_sing_box(self.process, timeout=8)
-            self.process = None
+        try:
+            if self.process is not None:
+                stop_child(self.process, timeout=8)
+                self.process = None
+        finally:
+            if self.bootstrap is not None:
+                stop_child(self.bootstrap, timeout=8)
+                self.bootstrap = None
 
 
 def run_sing_box(executable, config, relay=None):
@@ -500,7 +517,7 @@ def run_sing_box(executable, config, relay=None):
                         sleep(0.2)
                 finally:
                     try:
-                        stop_sing_box(backend)
+                        stop_child(backend)
                     finally:
                         if relay is not None:
                             relay.close()
