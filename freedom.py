@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import ctypes
 import hashlib
 from http.client import IncompleteRead
+from ipaddress import ip_network
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from time import sleep
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 import zipfile
 
@@ -35,6 +37,12 @@ SING_BOX_SHA256 = {
 }
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
+LINUX_ROUTE_TABLE = 18443
+LOCAL_NETWORKS = (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+)
 
 
 def require_command(name):
@@ -163,12 +171,12 @@ def ensure_sing_box(privileged=False):
     return str(binary)
 
 
-def elevation_command():
+def elevation_command(*arguments):
     if getattr(sys, "frozen", False):
         os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-        return [sys.executable]
+        return [sys.executable, *arguments]
     python = require_command("python3") if sys.platform == "linux" else sys.executable
-    return [python, "-I", str(Path(__file__).resolve())]
+    return [python, "-I", str(Path(__file__).resolve()), *arguments]
 
 
 @contextmanager
@@ -196,7 +204,62 @@ def route_lock():
         yield
 
 
-def sing_box_config(proxy_only):
+def existing_route_prefixes():
+    try:
+        if sys.platform == "linux":
+            ip = require_command("ip")
+            destinations = []
+            for family in ("-4", "-6"):
+                output = subprocess.check_output([ip, "-j", family, "route", "show", "table", "all"], timeout=5)
+                destinations.extend(route["dst"] for route in json.loads(output)
+                                    if "dst" in route and str(route.get("table")) != str(LINUX_ROUTE_TABLE))
+        elif sys.platform == "darwin":
+            output = subprocess.check_output(["/usr/sbin/netstat", "-rnW"], text=True, timeout=5)
+            destinations = [line.split()[0] for line in output.splitlines() if line.strip()]
+        else:
+            powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            output = subprocess.check_output([
+                str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+                "Get-NetRoute -PolicyStore ActiveStore -ErrorAction Stop | Select-Object -ExpandProperty DestinationPrefix",
+            ], text=True, timeout=10)
+            destinations = output.splitlines()
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        print("Could not read existing routes. Private networks still use system routing.", file=sys.stderr, flush=True)
+        return []
+
+    prefixes = set()
+    for destination in destinations:
+        address, _, length = destination.strip().partition("/")
+        address = address.split("%", 1)[0]
+        if sys.platform == "darwin" and address.replace(".", "").isdigit() and address.count(".") < 3:
+            octets = address.count(".") + 1
+            length = length or str(8 * octets)
+            address += ".0" * (4 - octets)
+        try:
+            prefix = ip_network(f"{address}/{length}" if length else address, strict=False)
+        except ValueError:
+            continue
+        if prefix.prefixlen:
+            prefixes.add(str(prefix))
+    return sorted(prefixes)
+
+
+def parse_spotify_proxy(value):
+    message = "Use an HTTPS proxy URL or socks5://127.0.0.1:PORT without credentials."
+    try:
+        endpoint = urlsplit(value)
+        port = endpoint.port
+    except ValueError:
+        raise argparse.ArgumentTypeError(message) from None
+    if (any(character.isspace() for character in value) or not endpoint.hostname or port == 0
+            or endpoint.username is not None or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment):
+        raise argparse.ArgumentTypeError(message)
+    if endpoint.scheme == "https" or (endpoint.scheme == "socks5" and endpoint.hostname == "127.0.0.1" and port):
+        return endpoint
+    raise argparse.ArgumentTypeError(message)
+
+
+def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_routes=()):
     if proxy_only:
         inbound = {"type": "http", "listen": "127.0.0.1", "listen_port": PORT}
     else:
@@ -207,11 +270,14 @@ def sing_box_config(proxy_only):
             "dns_mode": "disabled",
             # Cover both address families without replacing the existing default routes.
             "route_address": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
+            "route_exclude_address": sorted(set(LOCAL_NETWORKS).union(system_routes)),
         }
         if sys.platform == "linux":
             # Keep Freedom's policy routes separate from sing-box's default table and rule range.
-            inbound.update(strict_route=True, iproute2_table_index=18443, iproute2_rule_index=18443)
-    return {
+            inbound.update(strict_route=True, iproute2_table_index=LINUX_ROUTE_TABLE, iproute2_rule_index=18443)
+    fragment = {"records": "tls_record_fragment", "packets": "tls_fragment"}.get(tls_mode)
+    rules = [{"network": "tcp", "action": "route-options", fragment: True}] if fragment else []
+    config = {
         "log": {"level": "warn"},
         "dns": {"servers": [{"type": "local", "tag": "system"}]},
         "inbounds": [inbound],
@@ -219,10 +285,25 @@ def sing_box_config(proxy_only):
         "route": {
             "auto_detect_interface": not proxy_only,
             "default_domain_resolver": "system",
-            "rules": [{"network": "tcp", "action": "route-options", "tls_record_fragment": True}],
+            "rules": rules,
             "final": "direct",
         },
     }
+    if spotify_proxy:
+        host = spotify_proxy.hostname
+        outbound = {"tag": "spotify-proxy", "server": host, "server_port": spotify_proxy.port or 443}
+        if spotify_proxy.scheme == "socks5":
+            outbound.update(type="socks", version="5", network="tcp")
+        else:
+            outbound.update(type="http", tls={"enabled": True, "server_name": host})
+        if host == "127.0.0.1":
+            outbound["inet4_bind_address"] = host
+        config["outbounds"].append(outbound)
+        config["route"]["rules"].insert(0, {
+            "network": "tcp", "process_name": ["spotify", "Spotify", "Spotify.exe"],
+            "action": "route", "outbound": "spotify-proxy",
+        })
+    return config
 
 
 def run_sing_box(executable, config):
@@ -254,14 +335,17 @@ def run_sing_box(executable, config):
             signal.signal(signum, handler)
 
 
-def run_native_redirect():
+def run_native_redirect(spotify_proxy=None, tls_mode="records"):
+    flags = ["--spotify-proxy", spotify_proxy.geturl()] if spotify_proxy else []
+    if tls_mode != "records":
+        flags.extend(["--tls-mode", tls_mode])
     if sys.platform == "win32":
         shell = ctypes.windll.shell32
         if not shell.IsUserAnAdmin():
             execute = shell.ShellExecuteW
             execute.argtypes = [ctypes.c_void_p, *(ctypes.c_wchar_p,) * 4, ctypes.c_int]
             execute.restype = ctypes.c_void_p
-            executable, *arguments = elevation_command()
+            executable, *arguments = elevation_command(*flags)
             result = execute(None, "runas", executable, subprocess.list2cmdline(arguments), None, 1)
             if not result or result <= 32:
                 raise RuntimeError("Freedom requires an administrator terminal to set up system routing.")
@@ -270,15 +354,20 @@ def run_native_redirect():
         if sys.platform == "linux" and not shutil.which("sudo", path=SYSTEM_PATH):
             install_linux_sudo()
         sudo = require_command("sudo")
-        os.execv(sudo, [sudo, "--", *elevation_command()])
+        os.execv(sudo, [sudo, "--", *elevation_command(*flags)])
     backend = ensure_sing_box(privileged=True)
     with route_lock():
-        return run_sing_box(backend, sing_box_config(proxy_only=False))
+        return run_sing_box(backend, sing_box_config(False, spotify_proxy, tls_mode, existing_route_prefixes()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--proxy-only", action="store_true", help="Run the HTTP proxy for manual client configuration.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--proxy-only", action="store_true", help="Run the HTTP proxy for manual client configuration.")
+    mode.add_argument("--spotify-proxy", type=parse_spotify_proxy, metavar="URL",
+                      help="Route Spotify Desktop TCP traffic through an HTTPS or local SOCKS5 proxy.")
+    parser.add_argument("--tls-mode", choices=("records", "packets", "direct"), default="records",
+                        help="Use TLS record or TCP packet fragmentation, or forward TLS directly (default: records).")
     options = parser.parse_args()
 
     if sys.platform not in ("linux", "darwin", "win32"):
@@ -294,8 +383,8 @@ def main():
             else:
                 os.environ["LD_LIBRARY_PATH"] = original
     if options.proxy_only:
-        return run_sing_box(ensure_sing_box(), sing_box_config(proxy_only=True))
-    return run_native_redirect()
+        return run_sing_box(ensure_sing_box(), sing_box_config(proxy_only=True, tls_mode=options.tls_mode))
+    return run_native_redirect(options.spotify_proxy, options.tls_mode)
 
 
 if __name__ == "__main__":

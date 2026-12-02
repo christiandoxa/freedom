@@ -1,4 +1,6 @@
+from argparse import ArgumentTypeError
 import hashlib
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,9 +12,68 @@ import freedom
 
 class DependencyTests(unittest.TestCase):
     def test_standalone_elevation_relaunches_the_executable(self):
+        args = ["--spotify-proxy", "https://proxy.example:443", "--tls-mode", "packets"]
         with patch.object(freedom.sys, "frozen", True, create=True), patch.dict(freedom.os.environ):
-            self.assertEqual(freedom.elevation_command(), [freedom.sys.executable])
+            self.assertEqual(freedom.elevation_command(*args), [freedom.sys.executable, *args])
             self.assertEqual(freedom.os.environ["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
+    def test_spotify_proxy_config_is_limited_to_desktop_tcp(self):
+        for url, protocol, port in (("https://proxy.example", "http", 443), ("socks5://127.0.0.1:1080", "socks", 1080)):
+            with self.subTest(url=url):
+                config = freedom.sing_box_config(False, freedom.parse_spotify_proxy(url))
+                rule = config["route"]["rules"][0]
+                outbound = config["outbounds"][-1]
+                self.assertEqual(config["route"]["final"], "direct")
+                self.assertEqual(rule["network"], "tcp")
+                self.assertIn("spotify", rule["process_name"])
+                self.assertEqual(rule["outbound"], outbound["tag"])
+                self.assertEqual((outbound["type"], outbound["server_port"]), (protocol, port))
+                if protocol == "http":
+                    self.assertEqual(outbound["tls"], {"enabled": True, "server_name": "proxy.example"})
+
+    def test_spotify_proxy_rejects_untrusted_url_forms(self):
+        for url in ("http://proxy.example:80", "socks5://proxy.example:443", "https://user@proxy.example",
+                    "socks5://127.0.0.1", "https://proxy.example:0", "https://proxy.example:99999"):
+            with self.subTest(url=url), self.assertRaises(ArgumentTypeError):
+                freedom.parse_spotify_proxy(url)
+
+    def test_tls_modes_select_only_one_fragmentation_method(self):
+        for mode, option in (("records", "tls_record_fragment"), ("packets", "tls_fragment"), ("direct", None)):
+            with self.subTest(mode=mode):
+                rules = freedom.sing_box_config(proxy_only=True, tls_mode=mode)["route"]["rules"]
+                expected = [{"network": "tcp", "action": "route-options", option: True}] if option else []
+                self.assertEqual(rules, expected)
+
+    @patch("freedom.require_command", return_value="ip")
+    def test_linux_discovers_both_address_families_except_default_and_tun(self, _):
+        routes = [
+            b'[{"dst":"default"},{"dst":"203.0.113.0/24"},{"dst":"198.51.100.0/24","table":18443}]',
+            b'[{"dst":"::/0"},{"dst":"2001:db8:a::/64"}]',
+        ]
+        with patch.object(freedom.sys, "platform", "linux"), patch("freedom.subprocess.check_output", side_effect=routes):
+            self.assertEqual(freedom.existing_route_prefixes(), ["2001:db8:a::/64", "203.0.113.0/24"])
+
+    def test_macos_route_prefixes_normalize_abbreviations_and_scoped_addresses(self):
+        routes = ("Destination Gateway Flags Netif\ndefault 192.0.2.1 UG en0\n192.0.2 link#1 U en0\n"
+                  "203.0.113/24 link#1 U en0\nfe80::%en0/64 link#1 U en0\n")
+        with patch.object(freedom.sys, "platform", "darwin"), patch("freedom.subprocess.check_output", return_value=routes):
+            self.assertEqual(freedom.existing_route_prefixes(), ["192.0.2.0/24", "203.0.113.0/24", "fe80::/64"])
+
+    def test_windows_preserves_active_specific_routes(self):
+        routes = "0.0.0.0/0\n198.51.100.0/24\n::/0\n2001:db8:a::/64\n"
+        with patch.object(freedom.sys, "platform", "win32"), patch.dict(freedom.os.environ, {"SystemRoot": "Windows"}), patch(
+            "freedom.subprocess.check_output", return_value=routes
+        ):
+            self.assertEqual(freedom.existing_route_prefixes(), ["198.51.100.0/24", "2001:db8:a::/64"])
+
+    def test_tun_bypasses_private_and_existing_system_routes(self):
+        config = freedom.sing_box_config(False, system_routes=["198.51.100.0/24"])
+        exclusions = [ip_network(prefix) for prefix in config["inbounds"][0]["route_exclude_address"]]
+        for address in ("10.24.81.2", "172.20.4.8", "192.168.2.1", "100.65.0.10", "fd00::10", "198.51.100.12"):
+            with self.subTest(address=address):
+                self.assertTrue(any(ip_address(address) in prefix for prefix in exclusions))
+        self.assertFalse(any(ip_address("203.0.113.2") in prefix for prefix in exclusions))
+        self.assertEqual(config["inbounds"][0]["dns_mode"], "disabled")
 
     @patch("freedom.subprocess.run")
     def test_linux_decline_starts_no_installation(self, run):

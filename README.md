@@ -28,7 +28,9 @@ Install Python 3.8 or newer and run the script from an interactive terminal.
 
 The default mode requests administrator privileges and runs in the foreground. Press `Ctrl+C` in the running terminal to stop the backend and restore routing.
 
-Freedom uses the OS routing table. Loopback and more specific system routes may still be used by the OS. Existing DNS settings remain in use. [sing-box TUN documentation](https://sing-box.sagernet.org/configuration/inbound/tun/)
+Freedom keeps private, shared, link-local, and local multicast destinations on the system route. It also preserves specific routes present when it starts, including routes installed by a VPN. Existing DNS settings remain in use. Restart Freedom after connecting a VPN that adds new routes. [sing-box TUN documentation](https://sing-box.sagernet.org/configuration/inbound/tun/)
+
+Freedom defaults to `--tls-mode records`. Use `--tls-mode packets` for TCP packet fragmentation or `--tls-mode direct` to forward TLS handshakes intact. [sing-box TLS fragmentation](https://sing-box.sagernet.org/configuration/route/rule_action/#tls_fragment)
 
 ## Dependency setup
 
@@ -41,6 +43,15 @@ For unattended runs, install the dependencies before starting Freedom.
 ## Manual proxy
 
 Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at `http://127.0.0.1:18443`.
+
+## Spotify Desktop proxy
+
+Use `--spotify-proxy URL` with a trusted proxy that can reach Spotify. Freedom sends Spotify Desktop TCP connections through that proxy. The HTTPS proxy must support CONNECT and present a trusted certificate. A SOCKS5 proxy must listen on `127.0.0.1`.
+
+```sh
+./freedom.py --spotify-proxy https://proxy.example:443
+./freedom.py --spotify-proxy socks5://127.0.0.1:1080
+```
 
 ## Continuous integration
 
