@@ -23,7 +23,7 @@ def main():
         with tarfile.open(Path("dist/freedom") / name) as archive:
             archive.extractall(directory, filter="data")
         tor = directory / "tor" / ("tor.exe" if windows else "tor")
-        with patch.dict(app["built_in_spotify_relay"].__globals__, ensure_tor=lambda: tor):
+        with patch.dict(app["main"].__globals__, ensure_tor=lambda: tor):
             with app["built_in_spotify_relay"](backend) as relay, ExitStack() as processes:
                 config = app["sing_box_config"](True, spotify_relay=relay)
                 config["inbounds"][0]["listen_port"] = app["loopback_port"]()
