@@ -77,6 +77,9 @@ jobs:
               freedom.ensure_sing_box()
           PY
           python tests/proxy_smoke.py
+      - name: Test the built-in relay with a fresh profile
+        if: github.event_name == 'workflow_dispatch' && matrix.arch == 'x64'
+        run: python tests/relay_live.py
       - name: Package the standalone folder
         shell: bash
         env:

@@ -582,15 +582,17 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group):
     alternatives = [line for kind in ("obfs4", "meek", "snowflake", "webtunnel") for line in bridges.get(kind, [])]
     torrc = directory / "torrc"
     log = directory / "tor.log"
-    for attempt, (candidates, timeout) in enumerate(((preferred, 85), (alternatives, 85))):
-        if not candidates:
+    for attempt, (candidates, timeout) in enumerate(((None, 18), (preferred, 85), (alternatives, 85))):
+        if candidates == []:
             continue
         command = [str(tor), "-f", str(torrc), "--DataDirectory", str(directory / f"tor-{attempt}"),
                    "--SocksPort", f"127.0.0.1:{socks_port}", "--Log", "notice stdout"]
-        protocols = ",".join(sorted({line.split()[0] for line in candidates}))
-        torrc.write_text("ClientOnly 1\nUseBridges 1\n"
-                         f"ClientTransportPlugin {protocols} exec ./pluggable_transports/{lyrebird.name}\n"
-                         + "".join(f"Bridge {line}\n" for line in candidates), encoding="utf-8")
+        lines = ["ClientOnly 1"]
+        if candidates:
+            protocols = ",".join(sorted({line.split()[0] for line in candidates}))
+            lines.extend(["UseBridges 1", f"ClientTransportPlugin {protocols} exec ./pluggable_transports/{lyrebird.name}"])
+            lines.extend(f"Bridge {line}" for line in candidates)
+        torrc.write_text("\n".join(lines) + "\n", encoding="utf-8")
         with log.open("wb") as output:
             process = subprocess.Popen(command, cwd=tor.parent, env=tor_environment(tor),
                                        stdout=output, stderr=subprocess.STDOUT, **group)
@@ -657,6 +659,7 @@ def built_in_spotify_relay(backend):
         relay.bootstrap = bootstrap
         relay.bootstrap_directory = tor.parent
         relay.bootstrap_environment = tor_environment(tor)
+        relay.check_web_player = True
         yield relay
 
 
@@ -682,6 +685,7 @@ class SpotifyRelay:
         self.bootstrap = None
         self.bootstrap_directory = None
         self.bootstrap_environment = None
+        self.check_web_player = False
         self.process = None
         self.next_probe = monotonic() + 2
         self.startup_deadline = 0
@@ -712,7 +716,7 @@ class SpotifyRelay:
 
     def reachable(self, route):
         auth = b64encode(f"{route}:{self.secret}".encode()).decode()
-        probes = (*SPOTIFY_PROBES, *SPOTIFY_WEB_PROBES) if route == "direct" else SPOTIFY_PROBES
+        probes = (*SPOTIFY_PROBES, *SPOTIFY_WEB_PROBES) if route == "direct" or self.check_web_player else SPOTIFY_PROBES
         for host, path, statuses in probes:
             connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=4 if route == "direct" else 6)
             try:
