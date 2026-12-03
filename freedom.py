@@ -577,6 +577,37 @@ def riseup_profile(directory, gateways, credentials, socks_port):
     }
 
 
+def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group):
+    preferred = [line for line in bridges.get("obfs4", []) if line.split()[1].endswith((":443", ":80"))]
+    alternatives = [line for kind in ("obfs4", "meek", "snowflake", "webtunnel") for line in bridges.get(kind, [])]
+    torrc = directory / "torrc"
+    log = directory / "tor.log"
+    for attempt, (candidates, timeout) in enumerate(((preferred, 85), (alternatives, 85))):
+        if not candidates:
+            continue
+        command = [str(tor), "-f", str(torrc), "--DataDirectory", str(directory / f"tor-{attempt}"),
+                   "--SocksPort", f"127.0.0.1:{socks_port}", "--Log", "notice stdout"]
+        protocols = ",".join(sorted({line.split()[0] for line in candidates}))
+        torrc.write_text("ClientOnly 1\nUseBridges 1\n"
+                         f"ClientTransportPlugin {protocols} exec ./pluggable_transports/{lyrebird.name}\n"
+                         + "".join(f"Bridge {line}\n" for line in candidates), encoding="utf-8")
+        with log.open("wb") as output:
+            process = subprocess.Popen(command, cwd=tor.parent, env=tor_environment(tor),
+                                       stdout=output, stderr=subprocess.STDOUT, **group)
+        ready = False
+        deadline = monotonic() + timeout
+        try:
+            while process.poll() is None and monotonic() < deadline:
+                if "Bootstrapped 100%" in log.read_text(encoding="utf-8", errors="replace"):
+                    ready = True
+                    return command, process
+                sleep(0.4)
+        finally:
+            if not ready:
+                stop_child(process, timeout=8)
+    raise RuntimeError("Tor could not connect using the built-in transports.")
+
+
 @contextmanager
 def built_in_spotify_relay(backend):
     print("Preparing the built-in Spotify relay through Riseup.", flush=True)
@@ -584,30 +615,14 @@ def built_in_spotify_relay(backend):
     transports = tor.parent / "pluggable_transports"
     lyrebird = transports / ("lyrebird.exe" if sys.platform == "win32" else "lyrebird")
     configuration = json.loads((transports / "pt_config.json").read_text(encoding="utf-8"))
-    bridges = [bridge for kind in ("obfs4", "meek", "snowflake", "webtunnel")
-               for bridge in configuration["bridges"].get(kind, [])]
-    if not bridges or not lyrebird.is_file():
+    if not configuration["bridges"] or not lyrebird.is_file():
         raise RuntimeError("The verified Tor bundle is missing its default transport configuration.")
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
     with TemporaryDirectory(prefix="freedom-spotify-") as scratch, ExitStack() as processes:
         directory = Path(scratch)
         socks_port = loopback_port()
-        torrc = directory / "torrc"
-        torrc.write_text("ClientOnly 1\nUseBridges 1\n"
-                         f"ClientTransportPlugin obfs4,meek_lite,snowflake,webtunnel exec ./pluggable_transports/{lyrebird.name}\n"
-                         + "".join(f"Bridge {bridge}\n" for bridge in bridges), encoding="utf-8")
-        command = [str(tor), "-f", str(torrc), "--DataDirectory", str(directory / "tor"),
-                   "--SocksPort", f"127.0.0.1:{socks_port}", "--Log", "notice stdout"]
-        log = directory / "tor.log"
-        with log.open("wb") as output:
-            bootstrap = subprocess.Popen(command, cwd=tor.parent, env=tor_environment(tor),
-                                         stdout=output, stderr=subprocess.STDOUT, **group)
+        command, bootstrap = bootstrap_tor(tor, lyrebird, configuration["bridges"], directory, socks_port, group)
         processes.callback(stop_child, bootstrap, 8)
-        deadline = monotonic() + 95
-        while "Bootstrapped 100%" not in log.read_text(encoding="utf-8", errors="replace"):
-            if bootstrap.poll() is not None or monotonic() >= deadline:
-                raise RuntimeError("Tor could not connect using the built-in transports.")
-            sleep(0.4)
 
         port = loopback_port()
         secret = token_hex(24)
