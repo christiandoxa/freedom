@@ -49,11 +49,11 @@ jobs:
           name, checksum = freedom.tor_archive_name()
           archive = Path('dist/freedom') / name
           freedom.download_verified(f'https://dist.torproject.org/torbrowser/{freedom.TOR_VERSION}/{name}', checksum, archive)
-          with TemporaryDirectory() as temp, tarfile.open(archive) as package:
+          with TemporaryDirectory(ignore_cleanup_errors=sys.platform == 'win32') as temp, tarfile.open(archive) as package:
               package.extractall(temp, filter='data')
               tor = Path(temp) / 'tor' / ('tor.exe' if sys.platform == 'win32' else 'tor')
               assert (tor.parent / 'pluggable_transports' / 'pt_config.json').is_file()
-              subprocess.run([str(tor), '--version'], check=True, timeout=15)
+              subprocess.run([str(tor), '--version'], env=freedom.tor_environment(tor), check=True, timeout=15)
           PY
       - name: Test the standalone executable
         shell: bash

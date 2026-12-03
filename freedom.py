@@ -254,6 +254,12 @@ def tor_archive_name():
     return f"tor-expert-bundle-{target}-{TOR_VERSION}.tar.gz", TOR_SHA256[target]
 
 
+def tor_environment(tor):
+    if sys.platform == "linux":
+        return {**os.environ, "LD_LIBRARY_PATH": str(tor.parent)}
+    return None
+
+
 def ensure_tor():
     name, checksum = tor_archive_name()
     if sys.platform == "win32":
@@ -526,7 +532,7 @@ def request_riseup(port, secret, context, path):
     connection = HTTPSConnection("127.0.0.1", port, context=context, timeout=22)
     authorization = b64encode(f"freedom:{secret}".encode()).decode()
     try:
-        connection.set_tunnel("api.black.riseup.net", 443, headers={"Proxy-Authorization": f"Basic {authorization}"})
+        connection.set_tunnel("api.black.riseup.net", 4430, headers={"Proxy-Authorization": f"Basic {authorization}"})
         connection.request("GET", f"/3/{path}", headers={"Connection": "close"})
         response = connection.getresponse()
         if response.status != 200:
@@ -594,7 +600,8 @@ def built_in_spotify_relay(backend):
                    "--SocksPort", f"127.0.0.1:{socks_port}", "--Log", "notice stdout"]
         log = directory / "tor.log"
         with log.open("wb") as output:
-            bootstrap = subprocess.Popen(command, cwd=tor.parent, stdout=output, stderr=subprocess.STDOUT, **group)
+            bootstrap = subprocess.Popen(command, cwd=tor.parent, env=tor_environment(tor),
+                                         stdout=output, stderr=subprocess.STDOUT, **group)
         processes.callback(stop_child, bootstrap, 8)
         deadline = monotonic() + 95
         while "Bootstrapped 100%" not in log.read_text(encoding="utf-8", errors="replace"):
@@ -634,6 +641,7 @@ def built_in_spotify_relay(backend):
         relay = SpotifyRelay(profile)
         relay.bootstrap = bootstrap
         relay.bootstrap_directory = tor.parent
+        relay.bootstrap_environment = tor_environment(tor)
         yield relay
 
 
@@ -658,6 +666,7 @@ class SpotifyRelay:
         self.config.setdefault("route", {}).setdefault("auto_detect_interface", True)
         self.bootstrap = None
         self.bootstrap_directory = None
+        self.bootstrap_environment = None
         self.process = None
         self.next_probe = monotonic() + 2
         self.startup_deadline = 0
@@ -750,7 +759,8 @@ class SpotifyRelay:
             options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 if self.bootstrap_command and (self.bootstrap is None or self.bootstrap.poll() is not None):
-                    self.bootstrap = subprocess.Popen(self.bootstrap_command, cwd=self.bootstrap_directory, **options)
+                    self.bootstrap = subprocess.Popen(self.bootstrap_command, cwd=self.bootstrap_directory,
+                                                      env=self.bootstrap_environment, **options)
                 self.process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
             except OSError:
                 self.close()
