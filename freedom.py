@@ -434,7 +434,7 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
         "log": {"level": "warn"},
         "dns": {"servers": [{"type": "local", "tag": "system"}]},
         "inbounds": [inbound],
-        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "outbounds": [{"type": "direct", "tag": "direct", "connect_timeout": "10s"}],
         "route": {
             "auto_detect_interface": not proxy_only,
             "default_domain_resolver": "system",
