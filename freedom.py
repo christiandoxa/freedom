@@ -462,9 +462,10 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
             {"network": "udp", "port": 443, "domain_suffix": SPOTIFY_DOMAINS, "action": "reject", "no_drop": True},
         ])
         if spotify_relay is not None and spotify_relay.ipv4_only:
-            # A hostname lets the relay choose IPv4 when the browser has already chosen IPv6.
+            # Let the built-in relay resolve an address on its own network.
+            family = {} if spotify_relay.built_in else {"ip_version": 6}
             for host in SPOTIFY_WEB_HOSTS:
-                rules.append({"network": "tcp", "ip_version": 6, "domain": host, "action": "route",
+                rules.append({"network": "tcp", **family, "domain": host, "action": "route",
                               "override_address": host, "outbound": "spotify-proxy"})
             # Spotify's global API frontend can serve requests from its regional API hostnames.
             rules.append({"network": "tcp", "ip_version": 6, "domain_regex": r"^[a-z0-9]+-spclient\.spotify\.com$",

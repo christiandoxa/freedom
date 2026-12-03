@@ -105,17 +105,25 @@ def main():
             check_github()
             print("GitHub is reachable with the Spotify relay active.", flush=True)
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(channel="chrome", headless=True)
-                page = browser.new_page()
-                response = page.goto(SPOTIFY, wait_until="commit", timeout=30_000)
-                assert response and response.ok, "Spotify Web Player did not respond successfully."
-                page.locator('main a[href*="/track/"], main a[href*="/artist/"]').first.wait_for(timeout=90_000)
-                print("Spotify Web Player displayed its catalog in headless Chrome.", flush=True)
-                browser.close()
-            trace = re.sub(r"\x1b\[[0-9;]*m", "", log.read_text(encoding="utf-8", errors="replace"))
-            requests = re.findall(r"\[(\d+) [^]]+\].*domain: open\.spotify\.com(?:[, \n]|$)", trace)
-            assert any(re.search(rf"\[{request} [^]]+\].*outbound/socks\[spotify-proxy\]", trace) for request in requests), \
-                "The browser did not use the Spotify relay."
+                for args in ([], ["--host-resolver-rules=MAP open.spotify.com 203.0.113.10"]):
+                    offset = log.stat().st_size
+                    try:
+                        browser = playwright.chromium.launch(channel="chrome", headless=True, args=args)
+                        page = browser.new_page()
+                        response = page.goto(SPOTIFY, wait_until="commit", timeout=30_000)
+                        assert response and response.ok, "Spotify Web Player did not respond successfully."
+                        page.locator('main a[href*="/track/"], main a[href*="/artist/"]').first.wait_for(timeout=60_000)
+                        browser.close()
+                    finally:
+                        trace = log.read_bytes()[offset:].decode(errors="replace")
+                        trace = re.sub(r"\x1b\[[0-9;]*m", "", trace)
+                        requests = re.findall(r"\[(\d+) [^]]+\].*domain: open\.spotify\.com(?:[, \n]|$)", trace)
+                        proxied = any(re.search(rf"\[{request} [^]]+\].*outbound/socks\[spotify-proxy\]", trace)
+                                      for request in requests)
+                        print(f"Chrome Spotify request detected: {bool(requests)}, sent through relay: {proxied}.", flush=True)
+                    assert proxied, "The browser did not use the Spotify relay."
+                    scenario = "an unusable local IPv4 answer" if args else "normal DNS"
+                    print(f"Spotify Web Player displayed its catalog in headless Chrome with {scenario}.", flush=True)
         finally:
             if process.poll() is None:
                 if pid_path.exists():

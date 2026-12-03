@@ -77,7 +77,7 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(reject[field], spotify[field])
         web = next(rule for rule in web_rules if rule.get("domain") == "open.spotify.com")
         self.assertEqual((web["ip_version"], web["override_address"]), (6, "open.spotify.com"))
-        self.assertEqual((web["clash_mode"], web["outbound"]), ("SpotifyRelay", "spotify-proxy"))
+        self.assertEqual((web["clash_mode"], web["outbound"], web["ip_version"]), ("SpotifyRelay", "spotify-proxy", 6))
         self.assertEqual(config["route"]["final"], "direct")
         self.assertNotIn("ipv4_only", relay.config)
 
@@ -139,7 +139,11 @@ class DependencyTests(unittest.TestCase):
     @patch("freedom.subprocess.Popen")
     def test_built_in_spotify_relay_starts_and_waits_until_healthy(self, popen):
         popen.return_value.poll.return_value = None
-        relay = freedom.SpotifyRelay({"outbounds": [{"type": "direct", "tag": "direct"}]}, built_in=True)
+        relay = freedom.SpotifyRelay({"outbounds": [{"type": "direct", "tag": "direct"}], "ipv4_only": True}, built_in=True)
+        config = freedom.sing_box_config(False, spotify_relay=relay)
+        web = next(rule for rule in config["route"]["rules"] if rule.get("domain") == "open.spotify.com")
+        self.assertEqual(web["override_address"], "open.spotify.com")
+        self.assertNotIn("ip_version", web)
         with patch.object(relay, "reachable", side_effect=[False, True]) as reachable, \
                 patch.object(relay, "set_mode", return_value=True) as set_mode:
             for _ in range(2):
