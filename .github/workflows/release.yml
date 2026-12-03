@@ -78,8 +78,14 @@ jobs:
           PY
           python tests/proxy_smoke.py
       - name: Test the built-in relay with a fresh profile
-        if: github.event_name == 'workflow_dispatch' && matrix.arch == 'x64'
+        if: github.event_name == 'workflow_dispatch' && matrix.arch == 'x64' && runner.os != 'macOS'
         run: python tests/relay_live.py
+      - name: Test macOS system routing and Spotify in headless Chrome
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'macOS'
+        timeout-minutes: 8
+        run: |
+          python -m pip install playwright==1.65.3
+          python tests/macos_live.py
       - name: Package the standalone folder
         shell: bash
         env:
