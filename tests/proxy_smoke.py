@@ -19,10 +19,11 @@ BODY = b"response from the origin\n"
 
 class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
+        body = self.server.response_body
         self.send_response(200)
-        self.send_header("Content-Length", str(len(BODY)))
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(BODY)
+        self.wfile.write(body)
 
 
 def wait_for_listener(process):
@@ -58,7 +59,7 @@ def tls_contexts(directory):
     key = Path(directory) / "origin-key.pem"
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-         "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+         "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:open.spotify.com",
          "-keyout", str(key), "-out", str(certificate)],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
@@ -68,8 +69,9 @@ def tls_contexts(directory):
 
 
 @contextmanager
-def serve_origin(tls=None):
+def serve_origin(tls=None, body=BODY):
     with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as origin:
+        origin.response_body = body
         if tls is not None:
             origin.socket = tls.wrap_socket(origin.socket, server_side=True)
         server = Thread(target=origin.serve_forever, daemon=True)

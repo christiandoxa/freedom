@@ -18,18 +18,24 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(freedom.elevation_command(*args), [freedom.sys.executable, *args])
             self.assertEqual(freedom.os.environ["PYINSTALLER_RESET_ENVIRONMENT"], "1")
 
-    def test_spotify_proxy_config_is_limited_to_desktop_tcp(self):
+    def test_spotify_proxy_config_limits_relay_to_spotify(self):
         for url, protocol, port in (("https://proxy.example", "http", 443), ("socks5://127.0.0.1:1080", "socks", 1080)):
             with self.subTest(url=url):
                 config = freedom.sing_box_config(False, freedom.parse_spotify_proxy(url))
-                rule = config["route"]["rules"][0]
+                rule, sniff, quic, web, fragment = config["route"]["rules"]
                 outbound = config["outbounds"][-1]
                 self.assertEqual(config["route"]["final"], "direct")
                 self.assertEqual(rule["network"], "tcp")
-                self.assertIn("spotify", rule["process_name"])
+                self.assertEqual(rule["process_name"], ["spotify", "Spotify", "Spotify.exe"])
                 self.assertEqual(rule["outbound"], outbound["tag"])
                 self.assertNotIn("tls_record_fragment", rule)
                 self.assertNotIn("tls_fragment", rule)
+                self.assertEqual(sniff["sniffer"], ["http", "tls", "quic"])
+                self.assertEqual((quic["network"], quic["action"]), ("udp", "reject"))
+                self.assertEqual(web["domain_suffix"], ["spotify.com", "scdn.co", "spotifycdn.com"])
+                self.assertEqual(web["outbound"], outbound["tag"])
+                self.assertNotIn("clash_mode", web)
+                self.assertTrue(fragment["tls_record_fragment"])
                 self.assertEqual((outbound["type"], outbound["server_port"]), (protocol, port))
                 if protocol == "http":
                     self.assertEqual(outbound["tls"], {"enabled": True, "server_name": "proxy.example"})
@@ -42,14 +48,16 @@ class DependencyTests(unittest.TestCase):
 
     def test_ipv4_only_relay_rejects_spotify_ipv6_before_forwarding(self):
         relay = freedom.SpotifyRelay({"outbounds": [{"type": "direct", "tag": "direct"}], "ipv4_only": True})
-        config = freedom.sing_box_config(False, relay.proxy)
-        relay.configure(config)
-        _, reject, spotify, *_ = config["route"]["rules"]
+        config = freedom.sing_box_config(False, spotify_relay=relay)
+        _, reject, spotify, *web_rules = config["route"]["rules"]
         self.assertEqual(reject["ip_version"], 6)
         self.assertEqual(reject["action"], "reject")
         self.assertTrue(reject["no_drop"])
         for field in ("network", "process_name", "clash_mode"):
             self.assertEqual(reject[field], spotify[field])
+        web = next(rule for rule in web_rules if rule.get("domain") == "open.spotify.com")
+        self.assertEqual((web["ip_version"], web["override_address"]), (6, "open.spotify.com"))
+        self.assertEqual((web["clash_mode"], web["outbound"]), ("SpotifyRelay", "spotify-proxy"))
         self.assertEqual(config["route"]["final"], "direct")
         self.assertNotIn("ipv4_only", relay.config)
 
@@ -57,12 +65,12 @@ class DependencyTests(unittest.TestCase):
         settings = {"outbounds": [{"type": "direct", "tag": "direct"}], "bootstrap": ["/opt/relay/bootstrap"]}
         settings["bootstrap_bypass"] = ["/opt/relay/transport"]
         relay = freedom.SpotifyRelay(settings)
-        config = freedom.sing_box_config(False, relay.proxy, tls_mode="direct")
-        relay.configure(config)
-        probe_rule, spotify_rule, transport_rule = config["route"]["rules"]
+        config = freedom.sing_box_config(False, tls_mode="direct", spotify_relay=relay)
+        probe_rule, spotify_rule, transport_rule, *web_rules = config["route"]["rules"]
         self.assertEqual(probe_rule["auth_user"], "relay")
         self.assertEqual(spotify_rule["clash_mode"], "SpotifyRelay")
         self.assertIn("spotify", spotify_rule["process_name"])
+        self.assertTrue(all(rule["clash_mode"] == "SpotifyRelay" for rule in web_rules))
         self.assertEqual((transport_rule["process_path"], transport_rule["outbound"]), (["/opt/relay/transport"], "direct"))
         self.assertEqual(config["route"]["final"], "direct")
         self.assertEqual(config["outbounds"][-1]["password"], relay.config["inbounds"][0]["users"][0]["password"])
@@ -98,6 +106,15 @@ class DependencyTests(unittest.TestCase):
             self.assertFalse(relay.active)
             self.assertEqual(set_mode.call_args_list, [call("SpotifyRelay"), call("Rule")])
             self.assertEqual(stop.call_args_list, [call(process, timeout=8), call(bootstrap, timeout=8)])
+
+    @patch("freedom.HTTPSConnection")
+    def test_web_player_failure_can_start_the_relay(self, https):
+        relay = freedom.SpotifyRelay({"outbounds": [{"type": "direct", "tag": "direct"}]})
+        connection = https.return_value
+        connection.getresponse.side_effect = [Mock(status=status) for status in (200, 404, 403, 200, 404)]
+        self.assertFalse(relay.reachable("direct"))
+        self.assertEqual(connection.set_tunnel.call_args.args, ("open.spotify.com", 443))
+        self.assertTrue(relay.reachable("relay"))
 
     def test_tls_modes_select_only_one_fragmentation_method(self):
         for mode, option in (("records", "tls_record_fragment"), ("packets", "tls_fragment"), ("direct", None)):

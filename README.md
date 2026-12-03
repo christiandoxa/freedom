@@ -46,21 +46,21 @@ For unattended runs, install the dependencies before starting Freedom.
 
 Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at `http://127.0.0.1:18443`.
 
-## Spotify Desktop proxy
+## Spotify Desktop and Web Player
 
 Freedom can start a relay automatically from a trusted [sing-box JSON profile](https://sing-box.sagernet.org/configuration/). Configure an outbound or endpoint that can reach Spotify and set `route.final` to its tag. Use absolute paths for any files the profile needs. Freedom supplies an authenticated loopback SOCKS listener and runs the profile with administrator privileges.
 
 Place the profile at `/etc/freedom/spotify-relay.json` on Linux or macOS, with the file and directories writable only by root. On Windows, use `%ProgramFiles%\Freedom\spotify-relay.json` in an administrator-protected directory. Freedom reads it when started normally. To select a profile for one run, use `./freedom.py --spotify-relay /path/to/relay.json`, or pass the same option to the standalone executable.
 
-While Freedom runs with a profile, it periodically checks Spotify over the current direct route. After two failed checks it starts the relay and waits for Spotify to respond through it before sending Spotify Desktop TCP traffic there. Freedom keeps that route for the session and checks the direct connection again if a relay process exits. The relay stops with Freedom. Ordinary routing can continue while the relay starts or retries.
+On Linux, macOS, and Windows, Freedom checks Spotify over the direct route. After two failed checks, it starts the relay and waits for Spotify to respond. The active relay carries Spotify Desktop TCP traffic and recognized Web Player domains. Reload `open.spotify.com` if the browser already attempted to connect. Freedom keeps the relay active until it stops or the relay exits. Ordinary routing continues while the relay starts or retries.
 
 If the profile needs a separate foreground program, add a top-level `bootstrap` array with the executable's absolute path followed by its arguments. Freedom starts that program with the relay and stops both at the end of the session.
 
 Add the absolute paths of relay transport executables to `bootstrap_bypass` if they need intact TLS handshakes. Freedom applies this only to TCP connections from those executables.
 
-Set `"ipv4_only": true` for a relay that only supports IPv4. While the relay is selected, Freedom rejects IPv6 TCP connections from Spotify Desktop promptly so it can retry over IPv4.
+Set `"ipv4_only": true` for a relay that only supports IPv4. While the relay is selected, Freedom rejects IPv6 TCP connections from Spotify Desktop promptly so it can retry over IPv4. Freedom passes known Web Player hostnames to the relay when the browser selects IPv6.
 
-Use `--spotify-proxy URL` with a trusted proxy that can reach Spotify. Freedom sends Spotify Desktop TCP connections through that proxy with TLS handshakes intact. The HTTPS proxy must support CONNECT and present a trusted certificate. A SOCKS5 proxy must listen on `127.0.0.1`.
+Use `--spotify-proxy URL` to select a trusted proxy for Spotify Desktop and Web Player directly. Freedom forwards their TLS handshakes intact. The HTTPS proxy must support CONNECT and present a trusted certificate. A SOCKS5 proxy must listen on `127.0.0.1`.
 
 ```sh
 ./freedom.py --spotify-proxy https://proxy.example:443
@@ -69,6 +69,6 @@ Use `--spotify-proxy URL` with a trusted proxy that can reach Spotify. Freedom s
 
 ## Continuous integration
 
-GitHub Actions checks installation prompts and local proxy requests on Linux, macOS, and Windows. It also tests IPv4 and IPv6 TUN routing, TCP and UDP forwarding on ports other than 443, and route cleanup on each OS.
+GitHub Actions checks installation prompts, local proxy requests, and IPv4 and IPv6 TUN routing on Linux, macOS, and Windows. Each OS also tests relay selection by process and web hostname, TCP and UDP forwarding on ports other than 443, and route cleanup.
 
 The release workflow builds and tests each standalone archive on its target OS and CPU. Pushing a `v*` tag publishes the archives and their SHA-256 checksums.

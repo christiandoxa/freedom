@@ -44,8 +44,18 @@ DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
 LINUX_ROUTE_TABLE = 18443
 SPOTIFY_PROBES = (
-    ("apresolve.spotify.com", "/?type=accesspoint&type=dealer&type=spclient"),
-    ("spclient.wg.spotify.com", "/"),
+    ("apresolve.spotify.com", "/?type=accesspoint&type=dealer&type=spclient", range(200, 201)),
+    ("spclient.wg.spotify.com", "/", range(200, 500)),
+)
+SPOTIFY_WEB_PROBES = (
+    ("open.spotify.com", "/", range(200, 400)),
+    ("open.spotifycdn.com", "/", range(200, 500)),
+)
+SPOTIFY_DOMAINS = ["spotify.com", "scdn.co", "spotifycdn.com"]
+SPOTIFY_WEB_HOSTS = (
+    "open.spotify.com", "www.spotify.com", "open.spotifycdn.com", "encore.scdn.co", "i.scdn.co",
+    "apresolve.spotify.com", "clienttoken.spotify.com", "api.spotify.com",
+    "api-partner.spotify.com", "spclient.wg.spotify.com", "dealer.spotify.com",
 )
 LOCAL_NETWORKS = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -304,7 +314,7 @@ def parse_spotify_proxy(value):
     raise argparse.ArgumentTypeError(message)
 
 
-def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_routes=()):
+def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_routes=(), *, spotify_relay=None):
     if proxy_only:
         inbound = {"type": "http", "listen": "127.0.0.1", "listen_port": PORT}
     else:
@@ -321,7 +331,7 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
             # Keep Freedom's policy routes separate from sing-box's default table and rule range.
             inbound.update(strict_route=True, iproute2_table_index=LINUX_ROUTE_TABLE, iproute2_rule_index=18443)
     fragment = {"records": "tls_record_fragment", "packets": "tls_fragment"}.get(tls_mode)
-    rules = [{"network": "tcp", "action": "route-options", fragment: True}] if fragment else []
+    rules = []
     config = {
         "log": {"level": "warn"},
         "dns": {"servers": [{"type": "local", "tag": "system"}]},
@@ -334,6 +344,8 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
             "final": "direct",
         },
     }
+    if spotify_relay is not None:
+        spotify_proxy = spotify_relay.proxy
     if spotify_proxy:
         host = spotify_proxy.hostname
         outbound = {"tag": "spotify-proxy", "server": host, "server_port": spotify_proxy.port or 443}
@@ -344,10 +356,26 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
         if host == "127.0.0.1":
             outbound["inet4_bind_address"] = host
         config["outbounds"].append(outbound)
-        config["route"]["rules"].insert(0, {
-            "network": "tcp", "process_name": ["spotify", "Spotify", "Spotify.exe"],
-            "action": "route", "outbound": "spotify-proxy",
-        })
+        rules.extend([
+            {"network": "tcp", "process_name": ["spotify", "Spotify", "Spotify.exe"],
+             "action": "route", "outbound": "spotify-proxy"},
+            {"network": ["tcp", "udp"], "port": [80, 443], "action": "sniff", "sniffer": ["http", "tls", "quic"]},
+            # The relay carries TCP. Let Spotify clients retry QUIC over HTTPS.
+            {"network": "udp", "port": 443, "domain_suffix": SPOTIFY_DOMAINS, "action": "reject", "no_drop": True},
+        ])
+        if spotify_relay is not None and spotify_relay.ipv4_only:
+            # A hostname lets the relay choose IPv4 when the browser has already chosen IPv6.
+            for host in SPOTIFY_WEB_HOSTS:
+                rules.append({"network": "tcp", "ip_version": 6, "domain": host, "action": "route",
+                              "override_address": host, "outbound": "spotify-proxy"})
+            # Spotify's global API frontend can serve requests from its regional API hostnames.
+            rules.append({"network": "tcp", "ip_version": 6, "domain_regex": r"^[a-z0-9]+-spclient\.spotify\.com$",
+                          "action": "route", "override_address": "spclient.wg.spotify.com", "outbound": "spotify-proxy"})
+        rules.append({"network": "tcp", "domain_suffix": SPOTIFY_DOMAINS, "action": "route", "outbound": "spotify-proxy"})
+        if spotify_relay is not None:
+            spotify_relay.configure(config)
+    if fragment:
+        rules.append({"network": "tcp", "action": "route-options", fragment: True})
     return config
 
 
@@ -435,8 +463,9 @@ class SpotifyRelay:
             "users": [{"username": route, "password": self.secret} for route in ("direct", "relay")],
         })
         rules = config["route"]["rules"]
+        for rule in rules:
+            rule["clash_mode"] = "SpotifyRelay"
         spotify_rule = rules[0]
-        spotify_rule["clash_mode"] = "SpotifyRelay"
         rules.insert(0, {"inbound": "spotify-check", "auth_user": "relay", "action": "route", "outbound": "spotify-proxy"})
         if self.bootstrap_bypass:
             rules.insert(2, {"network": "tcp", "process_path": self.bootstrap_bypass, "action": "route", "outbound": "direct"})
@@ -449,13 +478,14 @@ class SpotifyRelay:
 
     def reachable(self, route):
         auth = b64encode(f"{route}:{self.secret}".encode()).decode()
-        for host, path in SPOTIFY_PROBES:
+        probes = (*SPOTIFY_PROBES, *SPOTIFY_WEB_PROBES) if route == "direct" else SPOTIFY_PROBES
+        for host, path, statuses in probes:
             connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=4 if route == "direct" else 6)
             try:
                 connection.set_tunnel(host, 443, headers={"Proxy-Authorization": f"Basic {auth}"})
                 connection.request("GET", path, headers={"Connection": "close"})
                 status = connection.getresponse().status
-                if (path != "/" and status != 200) or (path == "/" and not 200 <= status < 500):
+                if status not in statuses:
                     return False
             except (OSError, HTTPException):
                 return False
@@ -492,7 +522,7 @@ class SpotifyRelay:
         if self.process is not None:
             if self.reachable("relay") and self.process.poll() is None and self.set_mode("SpotifyRelay"):
                 self.active = True
-                print("Spotify relay is ready. Spotify Desktop now uses it.", flush=True)
+                print("Spotify relay is ready. Spotify Desktop and Web Player now use it.", flush=True)
             elif monotonic() >= self.startup_deadline:
                 self.close()
                 self.next_probe = monotonic() + 20
@@ -593,9 +623,7 @@ def run_native_redirect(spotify_proxy=None, tls_mode="records", relay_profile=No
     with route_lock():
         settings = read_spotify_relay(relay_profile) if spotify_proxy is None else None
         relay = SpotifyRelay(settings) if settings is not None else None
-        config = sing_box_config(False, relay.proxy if relay is not None else spotify_proxy, tls_mode, existing_route_prefixes())
-        if relay is not None:
-            relay.configure(config)
+        config = sing_box_config(False, spotify_proxy, tls_mode, existing_route_prefixes(), spotify_relay=relay)
         return run_sing_box(backend, config, relay)
 
 
@@ -604,7 +632,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--proxy-only", action="store_true", help="Run the HTTP proxy for manual client configuration.")
     mode.add_argument("--spotify-proxy", type=parse_spotify_proxy, metavar="URL",
-                      help="Route Spotify Desktop TCP traffic through an HTTPS or local SOCKS5 proxy.")
+                      help="Route Spotify Desktop and Web Player through an HTTPS or local SOCKS5 proxy.")
     mode.add_argument("--spotify-relay", type=Path, metavar="FILE",
                       help="Start a configured sing-box relay when Spotify cannot connect directly.")
     parser.add_argument("--tls-mode", choices=("records", "packets", "direct"), default="records",

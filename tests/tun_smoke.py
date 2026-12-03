@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import http.client
 from ipaddress import ip_address
 import json
@@ -24,6 +24,9 @@ BYPASS_ROUTES = [f"{ip}/{ip_address(ip).max_prefixlen}" for ip in BYPASS_IPS]
 HTTP_PORT = 8080
 TLS_PORT = 8443
 UDP_PORT = 53535
+WEB_PORT = 443
+WEB_HOST = "open.spotify.com"
+RELAY_BODY = b"response through the relay\n"
 WINDOWS = sys.platform == "win32"
 
 
@@ -58,14 +61,14 @@ def wait_for_routes(process, baseline):
     raise AssertionError("Freedom did not establish the temporary IPv4 and IPv6 routes.")
 
 
-def verify_http(address, port, tls=None):
+def verify_http(address, port, tls=None, host="localhost", expected=BODY):
     tcp = socket.create_connection((address, port), timeout=5)
-    with tcp, (tls.wrap_socket(tcp, server_hostname="localhost") if tls else tcp) as connection:
-        connection.sendall(b"GET /check HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    with tcp, (tls.wrap_socket(tcp, server_hostname=host) if tls else tcp) as connection:
+        connection.sendall(f"GET /check HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
         response = http.client.HTTPResponse(connection)
         response.begin()
         assert response.status == 200, response.status
-        assert response.read() == BODY
+        assert response.read() == expected
 
 
 class Echo(DatagramRequestHandler):
@@ -98,34 +101,45 @@ def main():
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     executable = os.environ["FREEDOM_TEST_BACKEND"]
     application = runpy.run_path(str(SCRIPT))
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
     with TemporaryDirectory() as directory:
         server_tls, client_tls = tls_contexts(directory)
-        with serve_origin() as http_port, serve_origin(server_tls) as tls_port, serve_udp() as udp_port:
-            config = application["sing_box_config"](proxy_only=False, system_routes=[BYPASS_ROUTES[-1]])
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            subprocess.run([executable, "check", "-c", str(path)], check=True, timeout=10)
-
-            relay = application["SpotifyRelay"]({"outbounds": [{"type": "direct", "tag": "direct"}], "ipv4_only": True})
-            managed = application["sing_box_config"](proxy_only=False, spotify_proxy=relay.proxy)
-            relay.configure(managed)
-            for name, settings in (("managed", managed), ("relay", relay.config)):
-                candidate = Path(directory) / f"{name}.json"
-                candidate.write_text(json.dumps(settings), encoding="utf-8")
-                subprocess.run([executable, "check", "-c", str(candidate)], check=True, timeout=10)
+        with ExitStack() as stack:
+            http_port = stack.enter_context(serve_origin())
+            tls_port = stack.enter_context(serve_origin(server_tls))
+            udp_port = stack.enter_context(serve_udp())
+            relay_port = stack.enter_context(serve_origin(server_tls, RELAY_BODY))
+            relay = application["SpotifyRelay"]({
+                "outbounds": [{"type": "direct", "tag": "direct"}], "ipv4_only": True,
+                "route": {"auto_detect_interface": False, "rules": [
+                    {"ip_version": 6, "action": "reject", "no_drop": True},
+                    {"port": [WEB_PORT, TLS_PORT], "action": "route-options",
+                     "override_address": "127.0.0.1", "override_port": relay_port},
+                ]},
+            })
+            config = application["sing_box_config"](False, system_routes=[BYPASS_ROUTES[-1]], spotify_relay=relay)
 
             # Limit the routed destinations to test networks on the hosted runner.
             config["inbounds"][0]["route_address"] = TEST_ROUTES + BYPASS_ROUTES
             config["route"]["auto_detect_interface"] = False
-            for network, external, origin in [("tcp", HTTP_PORT, http_port), ("tcp", TLS_PORT, tls_port), ("udp", UDP_PORT, udp_port)]:
+            desktop_rule = next(rule for rule in config["route"]["rules"] if "process_name" in rule and "outbound" in rule)
+            desktop_rule.update(process_name=[Path(sys.executable).resolve().name, "Python"], port=TLS_PORT)
+            origins = [("tcp", HTTP_PORT, http_port), ("tcp", TLS_PORT, tls_port),
+                       ("tcp", WEB_PORT, tls_port), ("udp", UDP_PORT, udp_port)]
+            for network, external, origin in origins:
                 config["route"]["rules"].append({
                     "network": network, "port": external, "action": "route-options",
                     "override_address": "127.0.0.1", "override_port": origin,
                 })
-            path.write_text(json.dumps(config), encoding="utf-8")
+            path = Path(directory) / "config.json"
+            relay_path = Path(directory) / "relay.json"
+            for candidate, settings in ((path, config), (relay_path, relay.config)):
+                candidate.write_text(json.dumps(settings), encoding="utf-8")
+                subprocess.run([executable, "check", "-c", str(candidate)], check=True, timeout=10)
             baseline = route_devices()
             bypass_before = [route_device(ip, prefix) for ip, prefix in zip(BYPASS_IPS, BYPASS_ROUTES)]
-            group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+            relay.process = subprocess.Popen([executable, "run", "-c", str(relay_path)], **group)
+            stack.callback(relay.close)
             command = [sys.executable, str(Path(__file__).resolve()), executable, str(path)]
             process = subprocess.Popen(command, **group)
             try:
@@ -136,12 +150,18 @@ def main():
                     verify_http(address, HTTP_PORT)
                     verify_http(address, TLS_PORT, client_tls)
                     verify_udp(address)
+                verify_http(TEST_IPS[0], WEB_PORT, client_tls, WEB_HOST)
+                assert relay.set_mode("SpotifyRelay"), "Freedom could not select the relay."
+                for address in TEST_IPS:
+                    verify_http(address, WEB_PORT, client_tls, WEB_HOST, RELAY_BODY)
+                    verify_http(address, WEB_PORT, client_tls)
+                verify_http(TEST_IPS[0], TLS_PORT, client_tls, expected=RELAY_BODY)
             finally:
                 if process.poll() is None:
                     process.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
                 assert process.wait(timeout=20) == 0, "The tunnel backend failed during shutdown."
             assert route_devices() == baseline, "Freedom left a test route behind."
-    print("IPv4 and IPv6 forwarding, private and system route bypass, and route restoration passed.")
+    print("IPv4 and IPv6 forwarding, Spotify relay routing, system route bypass, and route restoration passed.")
 
 
 if __name__ == "__main__":
