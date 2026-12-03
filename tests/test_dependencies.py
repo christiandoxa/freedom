@@ -39,6 +39,19 @@ class DependencyTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ArgumentTypeError):
                 freedom.parse_spotify_proxy(url)
 
+    def test_ipv4_only_relay_rejects_spotify_ipv6_before_forwarding(self):
+        relay = freedom.SpotifyRelay({"outbounds": [{"type": "direct", "tag": "direct"}], "ipv4_only": True})
+        config = freedom.sing_box_config(False, relay.proxy)
+        relay.configure(config)
+        _, reject, spotify, *_ = config["route"]["rules"]
+        self.assertEqual(reject["ip_version"], 6)
+        self.assertEqual(reject["action"], "reject")
+        self.assertTrue(reject["no_drop"])
+        for field in ("network", "process_name", "clash_mode"):
+            self.assertEqual(reject[field], spotify[field])
+        self.assertEqual(config["route"]["final"], "direct")
+        self.assertNotIn("ipv4_only", relay.config)
+
     def test_spotify_relay_is_started_only_after_failure_and_selected_after_readiness(self):
         settings = {"outbounds": [{"type": "direct", "tag": "direct"}], "bootstrap": ["/opt/relay/bootstrap"]}
         settings["bootstrap_bypass"] = ["/opt/relay/transport"]

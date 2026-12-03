@@ -56,6 +56,8 @@ If the profile needs a separate foreground program, add a top-level `bootstrap` 
 
 Add the absolute paths of relay transport executables to `bootstrap_bypass` if they need intact TLS handshakes. Freedom applies this only to TCP connections from those executables.
 
+Set `"ipv4_only": true` for a relay that only supports IPv4. While the relay is selected, Freedom rejects IPv6 TCP connections from Spotify Desktop promptly so it can retry over IPv4.
+
 Use `--spotify-proxy URL` with a trusted proxy that can reach Spotify. Freedom sends Spotify Desktop TCP connections through that proxy with TLS handshakes intact. The HTTPS proxy must support CONNECT and present a trusted certificate. A SOCKS5 proxy must listen on `127.0.0.1`.
 
 ```sh

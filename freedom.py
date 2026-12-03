@@ -347,6 +347,8 @@ def read_spotify_relay(profile=None):
     paths = config.get("bootstrap_bypass", [])
     if not isinstance(paths, list) or not all(isinstance(path, str) and Path(path).is_absolute() for path in paths):
         raise RuntimeError("Relay bootstrap bypass entries must be absolute executable paths.")
+    if not isinstance(config.get("ipv4_only", False), bool):
+        raise RuntimeError("Spotify relay ipv4_only must be true or false.")
     return config
 
 
@@ -373,6 +375,7 @@ class SpotifyRelay:
         self.config = config
         self.bootstrap_command = self.config.pop("bootstrap", None)
         self.bootstrap_bypass = self.config.pop("bootstrap_bypass", [])
+        self.ipv4_only = self.config.pop("ipv4_only", False)
         self.config["inbounds"] = [{
             "type": "socks", "tag": "spotify-relay", "listen": "127.0.0.1", "listen_port": self.relay_port,
             "users": [{"username": "freedom", "password": self.secret}],
@@ -394,10 +397,16 @@ class SpotifyRelay:
             "users": [{"username": route, "password": self.secret} for route in ("direct", "relay")],
         })
         rules = config["route"]["rules"]
-        rules[0]["clash_mode"] = "SpotifyRelay"
+        spotify_rule = rules[0]
+        spotify_rule["clash_mode"] = "SpotifyRelay"
         rules.insert(0, {"inbound": "spotify-check", "auth_user": "relay", "action": "route", "outbound": "spotify-proxy"})
         if self.bootstrap_bypass:
             rules.insert(2, {"network": "tcp", "process_path": self.bootstrap_bypass, "action": "route", "outbound": "direct"})
+        if self.ipv4_only:
+            rules.insert(1, {
+                "network": spotify_rule["network"], "process_name": spotify_rule["process_name"],
+                "clash_mode": spotify_rule["clash_mode"], "ip_version": 6, "action": "reject", "no_drop": True,
+            })
         config["outbounds"][-1].update(username="freedom", password=self.secret)
 
     def reachable(self, route):

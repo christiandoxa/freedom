@@ -106,7 +106,7 @@ def main():
             path.write_text(json.dumps(config), encoding="utf-8")
             subprocess.run([executable, "check", "-c", str(path)], check=True, timeout=10)
 
-            relay = application["SpotifyRelay"]({"outbounds": [{"type": "direct", "tag": "direct"}]})
+            relay = application["SpotifyRelay"]({"outbounds": [{"type": "direct", "tag": "direct"}], "ipv4_only": True})
             managed = application["sing_box_config"](proxy_only=False, spotify_proxy=relay.proxy)
             relay.configure(managed)
             for name, settings in (("managed", managed), ("relay", relay.config)):
