@@ -3,7 +3,7 @@
 
 import argparse
 from base64 import b64encode
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
@@ -17,7 +17,7 @@ import shlex
 import shutil
 import signal
 import socket
-from ssl import SSLCertVerificationError
+from ssl import PROTOCOL_TLS_CLIENT, SSLContext, SSLCertVerificationError
 from stat import S_ISLNK
 import subprocess
 import sys
@@ -40,6 +40,27 @@ SING_BOX_SHA256 = {
     "windows-amd64": "c298c9c295d320ac838aa284a36121cd6f1450feb6768b56fa4ed59f0d24517b",
     "windows-arm64": "1c74feb669e3f1e8d75589739ab4a7f33d8035f48b16ad980ac91078d871a840",
 }
+TOR_VERSION = "16.0.3"
+TOR_RELEASE = "v0.6.0"
+TOR_SHA256 = {
+    "linux-x86_64": "a3fae0d3c263b81ba09e3446bd2af92bc9f8f6edf5bd8f16ab666c6140dc29f7",
+    "linux-aarch64": "4252a9635fa7c9ab65bb26568364f76adaf0b7f23a1e60448c2d855afdd3f57b",
+    "macos-x86_64": "57b86966733bc1abf7f2aedaad95a94f4dd79517bdadf9028260f2ac97204a8a",
+    "macos-aarch64": "0afc78ae11288edd5e5cbb6f3ca45ede0505f275aabd95ccccd620630ee59e28",
+    "windows-x86_64": "b70cabe2b93b5b1fd144466e42afaabe7a1a470228912657b3b5776e9cb7a9f1",
+}
+# Public LEAP CA published at https://black.riseup.net/ca.crt.
+RISEUP_CA = """-----BEGIN CERTIFICATE-----
+MIIBYjCCAQigAwIBAgIBATAKBggqhkjOPQQDAjAXMRUwEwYDVQQDEwxMRUFQIFJv
+b3QgQ0EwHhcNMjYxMTAzMTkwNDQ4WhcNMzExMTAzMTkwOTQ4WjAXMRUwEwYDVQQD
+EwxMRUFQIFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQxOXBGu+gf
+pjHzVteGTWL6XnFxtEnKMFpKaJkA/VOHmESzoLsZRQxt88GssxaqC01J17idQiqv
+zgNpedmtvFtyo0UwQzAOBgNVHQ8BAf8EBAMCAqQwEgYDVR0TAQH/BAgwBgEB/wIB
+ATAdBgNVHQ4EFgQUZdoUlJrCIUNFrpffAq+LQjnwEz4wCgYIKoZIzj0EAwIDSAAw
+RQIgAQj003fHNaIWVth97ldbW7RFHIlPBMOpzlnIAXGRGqsCIQDM0Jup2mwcolhm
+4tgylCf58Z5pmt7bXAn6fBtoFbwjmA==
+-----END CERTIFICATE-----
+"""
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
 LINUX_ROUTE_TABLE = 18443
@@ -224,6 +245,57 @@ def ensure_sing_box(privileged=False):
         extension = "zip" if windows else "tar.gz"
         install_sing_box(runtime, f"{runtime.name}.{extension}", checksum, executable)
     return str(binary)
+
+
+def tor_archive_name():
+    system = {"linux": "linux", "darwin": "macos", "win32": "windows"}[sys.platform]
+    cpu = "x86_64" if system == "windows" or architecture() == "amd64" else "aarch64"
+    target = f"{system}-{cpu}"
+    return f"tor-expert-bundle-{target}-{TOR_VERSION}.tar.gz", TOR_SHA256[target]
+
+
+def ensure_tor():
+    name, checksum = tor_archive_name()
+    if sys.platform == "win32":
+        directory = Path(os.environ["ProgramFiles"]) / "Freedom"
+    elif sys.platform == "darwin":
+        directory = Path("/Library/Application Support/Freedom")
+    else:
+        directory = Path("/usr/local/libexec/freedom")
+    runtime = directory / name[:-7]
+    executable = runtime / "tor" / ("tor.exe" if sys.platform == "win32" else "tor")
+    if executable.is_file():
+        return executable
+
+    bundled = Path(sys.executable).with_name(name) if getattr(sys, "frozen", False) else None
+    if not (bundled and bundled.is_file()):
+        confirm_install([f"Tor Expert Bundle {TOR_VERSION} for the built-in Spotify relay"])
+    directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory) as scratch:
+        archive = Path(scratch) / name
+        if bundled and bundled.is_file():
+            shutil.copyfile(bundled, archive)
+            if archive.stat().st_size > DOWNLOAD_LIMIT or hashlib.sha256(archive.read_bytes()).hexdigest() != checksum:
+                raise RuntimeError("The bundled Tor archive failed checksum verification.")
+        else:
+            mirror = f"https://github.com/christiandoxa/freedom/releases/download/{TOR_RELEASE}/{name}"
+            try:
+                download_verified(mirror, checksum, archive)
+            except RuntimeError:
+                download_verified(f"https://dist.torproject.org/torbrowser/{TOR_VERSION}/{name}", checksum, archive)
+        extracted = Path(scratch) / "runtime"
+        with tarfile.open(archive) as package:
+            members = [entry for entry in package if entry.name.split("/", 1)[0] in ("tor", "data")]
+            options = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+            package.extractall(extracted, members=members, **options)
+        if not (extracted / "tor" / executable.name).is_file():
+            raise RuntimeError("The verified bundle does not contain Tor.")
+        try:
+            extracted.rename(runtime)
+        except OSError:
+            if not executable.is_file():
+                raise
+    return executable
 
 
 def elevation_command(*arguments):
@@ -444,6 +516,127 @@ def stop_child(process, timeout=None):
             process.wait()
 
 
+def loopback_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def request_riseup(port, secret, context, path):
+    connection = HTTPSConnection("127.0.0.1", port, context=context, timeout=22)
+    authorization = b64encode(f"freedom:{secret}".encode()).decode()
+    try:
+        connection.set_tunnel("api.black.riseup.net", 443, headers={"Proxy-Authorization": f"Basic {authorization}"})
+        connection.request("GET", f"/3/{path}", headers={"Connection": "close"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"Riseup returned HTTP {response.status} for relay setup.")
+        data = response.read(512 * 1024 + 1)
+        if len(data) > 512 * 1024:
+            raise RuntimeError("The relay provider response exceeds the limit.")
+        return data
+    finally:
+        connection.close()
+
+
+def riseup_profile(directory, gateways, credentials, socks_port):
+    servers = []
+    for gateway in gateways["gateways"]:
+        address = ip_network(gateway["ip_address"])
+        if address.version == 4 and address.prefixlen == 32 and address.is_global and any(
+            transport["type"] == "openvpn" and "tcp" in transport["protocols"] and "80" in transport["ports"]
+            for transport in gateway["capabilities"]["transport"]
+        ):
+            servers.append({"server": str(address.network_address), "server_port": 80})
+    if not servers:
+        raise RuntimeError("Riseup has no compatible TCP gateways in its directory.")
+    ca = directory / "riseup-ca.pem"
+    ca.write_text(RISEUP_CA, encoding="ascii")
+    client = directory / "riseup-client.pem"
+    client.write_bytes(credentials)
+    context = SSLContext(PROTOCOL_TLS_CLIENT)
+    context.load_cert_chain(str(client))
+    return {
+        "ipv4_only": True,
+        "outbounds": [{"type": "socks", "tag": "tor", "server": "127.0.0.1", "server_port": socks_port,
+                       "version": "5", "network": "tcp"}],
+        "endpoints": [{
+            "type": "openvpn-client", "tag": "riseup", "mode": "tls", "network": "tcp", "detour": "tor",
+            "servers": servers, "connect_timeout": "15s", "tls_timeout": "25s", "auth": "SHA512",
+            "data_ciphers": ["AES-256-GCM"], "tls": {"certificate_path": str(ca), "client_certificate_path": str(client),
+                                                     "client_key_path": str(client), "remote_certificate_tls": "server",
+                                                     "version_min": "1.2"},
+        }],
+        "route": {"final": "riseup"},
+    }
+
+
+@contextmanager
+def built_in_spotify_relay(backend):
+    print("Preparing the built-in Spotify relay through Riseup.", flush=True)
+    tor = ensure_tor()
+    transports = tor.parent / "pluggable_transports"
+    lyrebird = transports / ("lyrebird.exe" if sys.platform == "win32" else "lyrebird")
+    configuration = json.loads((transports / "pt_config.json").read_text(encoding="utf-8"))
+    bridges = [bridge for kind in ("obfs4", "meek", "snowflake", "webtunnel")
+               for bridge in configuration["bridges"].get(kind, [])]
+    if not bridges or not lyrebird.is_file():
+        raise RuntimeError("The verified Tor bundle is missing its default transport configuration.")
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
+    with TemporaryDirectory(prefix="freedom-spotify-") as scratch, ExitStack() as processes:
+        directory = Path(scratch)
+        socks_port = loopback_port()
+        torrc = directory / "torrc"
+        torrc.write_text("ClientOnly 1\nUseBridges 1\n"
+                         f"ClientTransportPlugin obfs4,meek_lite,snowflake,webtunnel exec ./pluggable_transports/{lyrebird.name}\n"
+                         + "".join(f"Bridge {bridge}\n" for bridge in bridges), encoding="utf-8")
+        command = [str(tor), "-f", str(torrc), "--DataDirectory", str(directory / "tor"),
+                   "--SocksPort", f"127.0.0.1:{socks_port}", "--Log", "notice stdout"]
+        log = directory / "tor.log"
+        with log.open("wb") as output:
+            bootstrap = subprocess.Popen(command, cwd=tor.parent, stdout=output, stderr=subprocess.STDOUT, **group)
+        processes.callback(stop_child, bootstrap, 8)
+        deadline = monotonic() + 95
+        while "Bootstrapped 100%" not in log.read_text(encoding="utf-8", errors="replace"):
+            if bootstrap.poll() is not None or monotonic() >= deadline:
+                raise RuntimeError("Tor could not connect using the built-in transports.")
+            sleep(0.4)
+
+        port = loopback_port()
+        secret = token_hex(24)
+        proxy_config = directory / "provider-proxy.json"
+        proxy_config.write_text(json.dumps({
+            "inbounds": [{"type": "http", "listen": "127.0.0.1", "listen_port": port,
+                          "users": [{"username": "freedom", "password": secret}]}],
+            "outbounds": [{"type": "socks", "server": "127.0.0.1", "server_port": socks_port, "version": "5"}],
+        }), encoding="utf-8")
+        proxy = subprocess.Popen([backend, "run", "-c", str(proxy_config)], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, **group)
+        try:
+            deadline = monotonic() + 8
+            while True:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                        break
+                except OSError:
+                    if proxy.poll() is not None or monotonic() >= deadline:
+                        raise RuntimeError("The relay setup proxy did not start.") from None
+                    sleep(0.1)
+            context = SSLContext(PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cadata=RISEUP_CA)
+            gateways = json.loads(request_riseup(port, secret, context, "config/eip-service.json"))
+            credentials = request_riseup(port, secret, context, "cert")
+        finally:
+            stop_child(proxy, timeout=8)
+
+        profile = riseup_profile(directory, gateways, credentials, socks_port)
+        profile.update(bootstrap=command, bootstrap_bypass=[str(tor), str(lyrebird)])
+        relay = SpotifyRelay(profile)
+        relay.bootstrap = bootstrap
+        relay.bootstrap_directory = tor.parent
+        yield relay
+
+
 class SpotifyRelay:
     def __init__(self, config):
         with socket.socket() as control, socket.socket() as probe, socket.socket() as relay:
@@ -464,6 +657,7 @@ class SpotifyRelay:
         }]
         self.config.setdefault("route", {}).setdefault("auto_detect_interface", True)
         self.bootstrap = None
+        self.bootstrap_directory = None
         self.process = None
         self.next_probe = monotonic() + 2
         self.startup_deadline = 0
@@ -555,8 +749,8 @@ class SpotifyRelay:
             print("Spotify's direct connection failed. Starting the configured relay.", flush=True)
             options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                if self.bootstrap_command:
-                    self.bootstrap = subprocess.Popen(self.bootstrap_command, **options)
+                if self.bootstrap_command and (self.bootstrap is None or self.bootstrap.poll() is not None):
+                    self.bootstrap = subprocess.Popen(self.bootstrap_command, cwd=self.bootstrap_directory, **options)
                 self.process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
             except OSError:
                 self.close()
@@ -636,9 +830,15 @@ def run_native_redirect(spotify_proxy=None, tls_mode="records", relay_profile=No
         sudo = require_command("sudo")
         os.execv(sudo, [sudo, "--", *elevation_command(*flags)])
     backend = ensure_sing_box(privileged=True)
-    with route_lock():
+    with route_lock(), ExitStack() as resources:
         settings = read_spotify_relay(relay_profile) if spotify_proxy is None else None
         relay = SpotifyRelay(settings) if settings is not None else None
+        if spotify_proxy is None and relay is None:
+            try:
+                relay = resources.enter_context(built_in_spotify_relay(backend))
+            except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError, tarfile.TarError) as error:
+                print(f"Built-in Spotify relay setup failed. Continuing with the direct route. {error}",
+                      file=sys.stderr, flush=True)
         config = sing_box_config(False, spotify_proxy, tls_mode, existing_route_prefixes(),
                                  spotify_relay=relay, ipv6=has_ipv6_route())
         return run_sing_box(backend, config, relay)

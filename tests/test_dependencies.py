@@ -12,6 +12,26 @@ import freedom
 
 
 class DependencyTests(unittest.TestCase):
+    def test_tor_archive_matches_each_platform(self):
+        for platform, cpu, target in (("linux", "amd64", "linux-x86_64"), ("darwin", "arm64", "macos-aarch64"),
+                                      ("win32", "arm64", "windows-x86_64")):
+            with self.subTest(platform=platform), patch.object(freedom.sys, "platform", platform), \
+                    patch.object(freedom, "architecture", return_value=cpu):
+                name, checksum = freedom.tor_archive_name()
+                self.assertIn(target, name)
+                self.assertEqual(checksum, freedom.TOR_SHA256[target])
+
+    @patch("freedom.SSLContext")
+    def test_automatic_profile_uses_only_public_supported_gateways(self, _):
+        capability = {"transport": [{"type": "openvpn", "protocols": ["tcp"], "ports": ["80"]}]}
+        gateways = {"gateways": [{"ip_address": ip, "capabilities": capability}
+                                 for ip in ("1.1.1.1", "10.0.0.1", "2001:db8::1")]}
+        with TemporaryDirectory() as path:
+            profile = freedom.riseup_profile(Path(path), gateways, b"test certificate bundle", 1080)
+            self.assertEqual(profile["endpoints"][0]["servers"], [{"server": "1.1.1.1", "server_port": 80}])
+            self.assertEqual(profile["route"]["final"], "riseup")
+            self.assertEqual(profile["outbounds"][0]["server_port"], 1080)
+
     def test_standalone_elevation_relaunches_the_executable(self):
         args = ["--spotify-proxy", "https://proxy.example:443", "--tls-mode", "packets"]
         with patch.object(freedom.sys, "frozen", True, create=True), patch.dict(freedom.os.environ):

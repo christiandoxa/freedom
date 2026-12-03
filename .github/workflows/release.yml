@@ -35,6 +35,26 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: pyinstaller==6.22.3
           python -m PyInstaller --onedir --name freedom freedom.py
+      - name: Include the verified Tor Expert Bundle
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tarfile
+          from tempfile import TemporaryDirectory
+          import freedom
+
+          name, checksum = freedom.tor_archive_name()
+          archive = Path('dist/freedom') / name
+          freedom.download_verified(f'https://dist.torproject.org/torbrowser/{freedom.TOR_VERSION}/{name}', checksum, archive)
+          with TemporaryDirectory() as temp, tarfile.open(archive) as package:
+              package.extractall(temp, filter='data')
+              tor = Path(temp) / 'tor' / ('tor.exe' if sys.platform == 'win32' else 'tor')
+              assert (tor.parent / 'pluggable_transports' / 'pt_config.json').is_file()
+              subprocess.run([str(tor), '--version'], check=True, timeout=15)
+          PY
       - name: Test the standalone executable
         shell: bash
         env:
@@ -75,6 +95,9 @@ jobs:
           license_file = next(path / 'LICENSE.txt' for path in license_paths if (path / 'LICENSE.txt').is_file())
           shutil.copyfile(license_file, folder / 'Python-LICENSE.txt')
           Path('release').mkdir()
+          if os.environ['TARGET'] != 'windows-arm64':
+              dependency = next(folder.glob('tor-expert-bundle-*.tar.gz'))
+              shutil.copyfile(dependency, Path('release') / dependency.name)
           kind = 'zip' if sys.platform == 'win32' else 'gztar'
           shutil.make_archive(f"release/freedom-{os.environ['TARGET']}", kind, 'dist', 'freedom')
           PY
@@ -99,11 +122,11 @@ jobs:
           path: release
       - name: Generate archive checksums
         working-directory: release
-        run: sha256sum freedom-* > SHA256SUMS
+        run: sha256sum freedom-* tor-expert-bundle-* > SHA256SUMS
       - name: Publish on GitHub
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "Freedom $GITHUB_REF_NAME" \
-            --notes 'Extract the entire folder. Run `./freedom` on Linux or macOS, or `.\freedom.exe` on Windows. Python is included. Freedom offers to install any missing networking tools. Use `SHA256SUMS` to verify the archive.'
+            --notes 'Extract the entire folder. Run `./freedom` on Linux or macOS, or `.\freedom.exe` on Windows. Python and the Tor relay dependency are included. Freedom can generate a Spotify relay profile automatically and offers to install other missing networking tools. Use `SHA256SUMS` to verify the archive.'

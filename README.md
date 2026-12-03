@@ -4,7 +4,7 @@ Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. Sy
 
 ## Standalone releases
 
-Download the archive for your OS and CPU from [GitHub Releases](https://github.com/christiandoxa/freedom/releases) and extract the entire `freedom` folder. Each archive includes Python and the libraries needed to run the executable.
+Download the archive for your OS and CPU from [GitHub Releases](https://github.com/christiandoxa/freedom/releases) and extract the entire `freedom` folder. Each archive includes Python, its libraries, and the verified Tor Expert Bundle used by the built-in Spotify relay.
 
 | OS | Archives | Run from the extracted folder |
 | --- | --- | --- |
@@ -48,7 +48,9 @@ Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at 
 
 ## Spotify Desktop and Web Player
 
-Freedom can start a relay automatically from a trusted [sing-box JSON profile](https://sing-box.sagernet.org/configuration/). Configure an outbound or endpoint that can reach Spotify and set `route.final` to its tag. Use absolute paths for any files the profile needs. Freedom supplies an authenticated loopback SOCKS listener and runs the profile with administrator privileges.
+Freedom generates a temporary Spotify relay profile automatically on Linux, macOS, and Windows when there is no local profile. It uses the [Tor Expert Bundle](https://www.torproject.org/download/tor/) and [RiseupVPN](https://riseup.net/vpn) to prepare the route. If you run from source, Freedom offers to download the verified Tor bundle when needed. The standalone package includes it. If the built-in route cannot be prepared, Freedom starts with ordinary routing.
+
+To use your own relay, supply a trusted [sing-box JSON profile](https://sing-box.sagernet.org/configuration/) with an outbound or endpoint that can reach Spotify and set `route.final` to its tag. Use absolute paths for any files the profile needs. Freedom supplies an authenticated loopback SOCKS listener and runs the profile with administrator privileges.
 
 Place the profile at `/etc/freedom/spotify-relay.json` on Linux or macOS, with the file and directories writable only by root. On Windows, use `%ProgramFiles%\Freedom\spotify-relay.json` in an administrator-protected directory. Freedom reads it when started normally. To select a profile for one run, use `./freedom.py --spotify-relay /path/to/relay.json`, or pass the same option to the standalone executable.
 
