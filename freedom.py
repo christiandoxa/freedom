@@ -314,18 +314,34 @@ def parse_spotify_proxy(value):
     raise argparse.ArgumentTypeError(message)
 
 
-def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_routes=(), *, spotify_relay=None):
+def has_ipv6_route():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
+            # A UDP connect checks the kernel route without sending a packet.
+            probe.connect(("2606:4700:4700::1111", 443))
+    except OSError:
+        return False
+    return True
+
+
+def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_routes=(), *, spotify_relay=None, ipv6=True):
     if proxy_only:
         inbound = {"type": "http", "listen": "127.0.0.1", "listen_port": PORT}
     else:
+        addresses = ["198.18.0.1/30"]
+        routes = ["0.0.0.0/1", "128.0.0.0/1"]
+        if ipv6:
+            addresses.append("fdfe:dcba:9876::1/126")
+            routes.extend(["::/1", "8000::/1"])
         inbound = {
             "type": "tun",
-            "address": ["198.18.0.1/30", "fdfe:dcba:9876::1/126"],
+            "address": addresses,
             "auto_route": True,
             "dns_mode": "disabled",
-            # Cover both address families without replacing the existing default routes.
-            "route_address": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
-            "route_exclude_address": sorted(set(LOCAL_NETWORKS).union(system_routes)),
+            "route_address": routes,
+            "route_exclude_address": sorted(
+                prefix for prefix in set(LOCAL_NETWORKS).union(system_routes) if ipv6 or ":" not in prefix
+            ),
         }
         if sys.platform == "linux":
             # Keep Freedom's policy routes separate from sing-box's default table and rule range.
@@ -623,7 +639,8 @@ def run_native_redirect(spotify_proxy=None, tls_mode="records", relay_profile=No
     with route_lock():
         settings = read_spotify_relay(relay_profile) if spotify_proxy is None else None
         relay = SpotifyRelay(settings) if settings is not None else None
-        config = sing_box_config(False, spotify_proxy, tls_mode, existing_route_prefixes(), spotify_relay=relay)
+        config = sing_box_config(False, spotify_proxy, tls_mode, existing_route_prefixes(),
+                                 spotify_relay=relay, ipv6=has_ipv6_route())
         return run_sing_box(backend, config, relay)
 
 

@@ -1,6 +1,6 @@
 # Freedom
 
-Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 and IPv6 traffic across TCP and UDP ports without an IP or domain list. TLS record fragmentation applies to TCP ClientHello messages carrying a hostname on any port. Other traffic uses direct forwarding. Connectivity depends on the network and destination.
+Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. The routing covers TCP and UDP ports without an IP or domain list. TLS record fragmentation applies to TCP ClientHello messages carrying a hostname on any port. Other traffic uses direct forwarding. Connectivity depends on the network and destination.
 
 ## Standalone releases
 

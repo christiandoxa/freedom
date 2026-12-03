@@ -123,6 +123,19 @@ class DependencyTests(unittest.TestCase):
                 expected = [{"network": "tcp", "action": "route-options", option: True}] if option else []
                 self.assertEqual(rules, expected)
 
+    @patch("freedom.socket.socket")
+    def test_tun_uses_ipv6_only_when_the_system_has_an_outbound_route(self, socket):
+        connection = socket.return_value.__enter__.return_value
+        self.assertTrue(freedom.has_ipv6_route())
+        connection.connect.side_effect = OSError("Network is unreachable")
+        config = freedom.sing_box_config(False, system_routes=["203.0.113.0/24", "2001:db8::/48"],
+                                        ipv6=freedom.has_ipv6_route())
+        inbound = config["inbounds"][0]
+        self.assertEqual(inbound["address"], ["198.18.0.1/30"])
+        self.assertEqual(inbound["route_address"], ["0.0.0.0/1", "128.0.0.0/1"])
+        self.assertIn("203.0.113.0/24", inbound["route_exclude_address"])
+        self.assertTrue(all(":" not in prefix for prefix in inbound["route_exclude_address"]))
+
     @patch("freedom.require_command", return_value="ip")
     def test_linux_discovers_both_address_families_except_default_and_tun(self, _):
         routes = [
