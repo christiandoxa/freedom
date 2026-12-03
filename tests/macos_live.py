@@ -1,10 +1,12 @@
 """Exercise a clean relay startup while macOS system routing is active."""
 
+from http.client import HTTPSConnection
 import os
 from pathlib import Path
 import re
 import runpy
 import signal
+from ssl import PROTOCOL_TLS_CLIENT, SSLContext
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -31,6 +33,10 @@ def launch_freedom(pid_path):
     reachable = app["SpotifyRelay"].reachable
     baseline = route_interface("1.1.1.1")
     attempted = ready = False
+    empty_trust_store = SSLContext(PROTOCOL_TLS_CLIENT)
+
+    def https_without_ca(*args, **kwargs):
+        return HTTPSConnection(*args, **kwargs, context=empty_trust_store)
 
     def check_reachable(relay, route):
         nonlocal attempted, ready
@@ -40,9 +46,10 @@ def launch_freedom(pid_path):
                 attempted = True
                 print("Original macOS routes stayed active during the first relay retry.", flush=True)
                 return False
-            ready = reachable(relay, route)
-            return ready
-        return reachable(relay, route)
+        with patch.dict(namespace, HTTPSConnection=https_without_ca):
+            healthy = reachable(relay, route)
+        ready = ready or healthy
+        return healthy
 
     def debug_run(executable, config, relay):
         config["log"]["level"] = "debug"
@@ -94,6 +101,7 @@ def main():
             wait_for_status(process, log, "sing-box started", 15)
             assert route_interface("1.1.1.1") != baseline, "Freedom did not install its normal system routes."
             wait_for_status(process, log, SPOTIFY_READY, 60)
+            print("Spotify probes passed using the macOS trust store with Python's trust store empty.", flush=True)
             check_github()
             print("GitHub is reachable with the Spotify relay active.", flush=True)
             with sync_playwright() as playwright:

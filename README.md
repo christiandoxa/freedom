@@ -50,7 +50,7 @@ Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at 
 
 Freedom generates a temporary Spotify relay profile automatically on Linux, macOS, and Windows when there is no local profile. It uses the [Tor Expert Bundle](https://www.torproject.org/download/tor/) and [RiseupVPN](https://riseup.net/vpn) to prepare the route. The built-in relay carries Spotify traffic once Spotify Desktop and Web Player checks pass. Freedom starts with ordinary routing if profile preparation fails. If you run from source, Freedom offers to download the verified Tor bundle when needed. The standalone package includes it.
 
-On macOS, Freedom checks the built-in relay before installing system routes and checks it again after installation. If the relay fails either check, Freedom exits with the original system routes active.
+On macOS, Freedom checks the built-in relay before installing system routes and checks it again after installation. Spotify checks retry with macOS curl if Python cannot verify a certificate. If the relay fails either readiness check, Freedom exits with the original system routes active.
 
 To use your own relay, supply a trusted [sing-box JSON profile](https://sing-box.sagernet.org/configuration/) with an outbound or endpoint that can reach Spotify and set `route.final` to its tag. Use absolute paths for any files the profile needs. Freedom supplies an authenticated loopback SOCKS listener and runs the profile with administrator privileges.
 

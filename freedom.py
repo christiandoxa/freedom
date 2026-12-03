@@ -104,10 +104,14 @@ def confirm_install(dependencies):
         raise RuntimeError("Installation declined.")
 
 
-def download_with_macos_curl(url, destination):
+def macos_curl_environment():
     env = os.environ.copy()
     for name in ("CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"):
         env.pop(name, None)
+    return env
+
+
+def download_with_macos_curl(url, destination):
     with TemporaryDirectory(dir=destination.parent) as directory:
         archive = Path(directory) / destination.name
         try:
@@ -116,7 +120,7 @@ def download_with_macos_curl(url, destination):
                  "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
                  "--max-time", "180", "--retry", "1", "--retry-max-time", "180",
                  "--max-filesize", str(DOWNLOAD_LIMIT), "--output", str(archive), "--", url],
-                env=env, check=True, capture_output=True, timeout=195,
+                env=macos_curl_environment(), check=True, capture_output=True, timeout=195,
             )
         except subprocess.CalledProcessError as error:
             raise RuntimeError(f"Could not download {destination.name} with macOS curl (exit {error.returncode}).") from error
@@ -716,19 +720,37 @@ class SpotifyRelay:
     def reachable(self, route):
         auth = b64encode(f"{route}:{self.secret}".encode()).decode()
         probes = (*SPOTIFY_PROBES, *SPOTIFY_WEB_PROBES) if route == "direct" or self.built_in else SPOTIFY_PROBES
+        timeout = 4 if route == "direct" else 6
         for host, path, statuses in probes:
-            connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=4 if route == "direct" else 6)
+            connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=timeout)
             try:
                 connection.set_tunnel(host, 443, headers={"Proxy-Authorization": f"Basic {auth}"})
                 connection.request("GET", path, headers={"Connection": "close"})
                 status = connection.getresponse().status
-                if status not in statuses:
+            except SSLCertVerificationError:
+                if sys.platform != "darwin":
                     return False
+                status = self.macos_probe_status(route, host, path, timeout)
             except (OSError, HTTPException):
                 return False
             finally:
                 connection.close()
+            if status not in statuses:
+                return False
         return True
+
+    def macos_probe_status(self, route, host, path, timeout):
+        try:
+            response = subprocess.run(
+                ["/usr/bin/curl", "--disable", "--config", "-", "--silent", "--proto", "=https", "--noproxy", "",
+                 "--proxy", f"http://127.0.0.1:{self.probe_port}", "--output", os.devnull,
+                 "--write-out", "%{http_code}", "--max-time", str(timeout), "--", f"https://{host}{path}"],
+                input=f'proxy-user = "{route}:{self.secret}"\n', env=macos_curl_environment(),
+                capture_output=True, text=True, timeout=timeout + 2,
+            )
+            return int(response.stdout) if response.returncode == 0 else 0
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return 0
 
     def set_mode(self, mode):
         connection = HTTPConnection("127.0.0.1", self.control_port, timeout=2)
@@ -812,8 +834,7 @@ def run_sing_box(executable, config, relay=None):
         nonlocal stopping
         stopping = True
 
-    def wait_for_relay(backend, timeout):
-        deadline = monotonic() + timeout
+    def wait_for_relay(backend, deadline):
         while not stopping and monotonic() < deadline and backend.poll() is None and relay.process.poll() is None:
             if relay.reachable("relay"):
                 return True
@@ -840,7 +861,7 @@ def run_sing_box(executable, config, relay=None):
                 with subprocess.Popen([executable, "run", "-c", str(probe_path)], stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL, **group) as probe:
                     try:
-                        ready = wait_for_relay(probe, 75)
+                        ready = wait_for_relay(probe, relay.startup_deadline)
                     finally:
                         stop_child(probe)
                 if not ready and not stopping:
@@ -853,7 +874,7 @@ def run_sing_box(executable, config, relay=None):
             with subprocess.Popen([executable, "run", "-c", str(path)], **group) as backend:
                 try:
                     if preflight:
-                        ready = wait_for_relay(backend, 35)
+                        ready = wait_for_relay(backend, monotonic() + 35)
                         if stopping:
                             return 130
                         if not ready:
