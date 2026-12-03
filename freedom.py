@@ -777,17 +777,20 @@ class SpotifyRelay:
                 return
             print("Spotify's direct connection failed. Starting the configured relay.", flush=True)
         self.failures = 0
-        self.startup_deadline = monotonic() + 240
-        options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            if self.bootstrap_command and (self.bootstrap is None or self.bootstrap.poll() is not None):
-                self.bootstrap = subprocess.Popen(self.bootstrap_command, cwd=self.bootstrap_directory,
-                                                  env=self.bootstrap_environment, **options)
-            self.process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
+            self.start(executable, path, group)
         except OSError:
             self.close()
             self.next_probe = monotonic() + 20
             print("Could not start the Spotify relay. Continuing with the direct connection.", flush=True)
+
+    def start(self, executable, path, group):
+        options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.bootstrap_command and (self.bootstrap is None or self.bootstrap.poll() is not None):
+            self.bootstrap = subprocess.Popen(self.bootstrap_command, cwd=self.bootstrap_directory,
+                                              env=self.bootstrap_environment, **options)
+        self.process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
+        self.startup_deadline = monotonic() + 240
 
     def close(self):
         try:
@@ -802,37 +805,67 @@ class SpotifyRelay:
 
 def run_sing_box(executable, config, relay=None):
     windows = sys.platform == "win32"
+    preflight = sys.platform == "darwin" and relay is not None and relay.built_in and config["inbounds"][0]["type"] == "tun"
     stopping = False
 
     def request_stop(*_):
         nonlocal stopping
         stopping = True
 
+    def wait_for_relay(backend, timeout):
+        deadline = monotonic() + timeout
+        while not stopping and monotonic() < deadline and backend.poll() is None and relay.process.poll() is None:
+            if relay.reachable("relay"):
+                return True
+            sleep(1)
+        return False
+
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGBREAK if windows else signal.SIGHUP)
     previous = {signum: signal.signal(signum, request_stop) for signum in signals}
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if windows else {"start_new_session": True}
     try:
-        with TemporaryDirectory() as directory:
+        with TemporaryDirectory() as directory, ExitStack() as cleanup:
             path = Path(directory) / "config.json"
             relay_path = Path(directory) / "spotify-relay.json"
             if relay is not None:
+                cleanup.callback(relay.close)
                 relay_path.write_text(json.dumps(relay.config), encoding="utf-8")
-            path.write_text(json.dumps(config), encoding="utf-8")
+            if preflight and not stopping:
+                print("Starting the built-in Spotify relay before changing macOS routes.", flush=True)
+                probe_config = sing_box_config(True, tls_mode="direct", spotify_relay=relay)
+                probe_config["inbounds"].pop(0)
+                probe_path = Path(directory) / "spotify-check.json"
+                probe_path.write_text(json.dumps(probe_config), encoding="utf-8")
+                relay.start(executable, relay_path, group)
+                with subprocess.Popen([executable, "run", "-c", str(probe_path)], stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, **group) as probe:
+                    try:
+                        ready = wait_for_relay(probe, 75)
+                    finally:
+                        stop_child(probe)
+                if not ready and not stopping:
+                    raise RuntimeError("The built-in Spotify relay did not become ready. macOS kept its original routes.")
+                config["experimental"]["clash_api"]["default_mode"] = "SpotifyRelay"
             if stopping:
                 return 130
+            path.write_text(json.dumps(config), encoding="utf-8")
             print("Starting Freedom. Press Ctrl+C to stop.", flush=True)
             with subprocess.Popen([executable, "run", "-c", str(path)], **group) as backend:
                 try:
+                    if preflight:
+                        ready = wait_for_relay(backend, 35)
+                        if stopping:
+                            return 130
+                        if not ready:
+                            raise RuntimeError("The Spotify relay lost connectivity after routing changed. Restoring macOS routes.")
+                        relay.active = True
+                        print("Spotify relay is ready. Spotify Desktop and Web Player now use it.", flush=True)
                     while not stopping and backend.poll() is None:
                         if relay is not None:
                             relay.update(executable, relay_path, group)
                         sleep(0.2)
                 finally:
-                    try:
-                        stop_child(backend)
-                    finally:
-                        if relay is not None:
-                            relay.close()
+                    stop_child(backend)
                 return backend.wait()
     finally:
         for signum, handler in previous.items():

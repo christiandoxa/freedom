@@ -17,7 +17,9 @@ from proxy_smoke import SCRIPT
 GITHUB = "https://github.com/christiandoxa/freedom"
 SPOTIFY = "https://open.spotify.com/"
 SPOTIFY_READY = "Spotify relay is ready."
-STATUS_LINES = ("Preparing", "Starting Freedom", "Starting the built-in Spotify relay", "Built-in Spotify relay", "Spotify relay")
+STATUS_LINES = ("Preparing", "Starting Freedom", "Starting the built-in Spotify relay", "Built-in Spotify relay",
+                "Spotify relay", "Original macOS routes", "RuntimeError: The Spotify relay",
+                "RuntimeError: The built-in Spotify relay")
 
 
 def launch_freedom(pid_path):
@@ -26,12 +28,28 @@ def launch_freedom(pid_path):
     assert app["read_spotify_relay"]() is None
     Path(pid_path).write_text(str(os.getpid()), encoding="ascii")
     run = app["run_sing_box"]
+    reachable = app["SpotifyRelay"].reachable
+    baseline = route_interface("1.1.1.1")
+    attempted = ready = False
+
+    def check_reachable(relay, route):
+        nonlocal attempted, ready
+        if not ready:
+            assert route == "relay" and route_interface("1.1.1.1") == baseline
+            if not attempted:
+                attempted = True
+                print("Original macOS routes stayed active during the first relay retry.", flush=True)
+                return False
+            ready = reachable(relay, route)
+            return ready
+        return reachable(relay, route)
 
     def debug_run(executable, config, relay):
         config["log"]["level"] = "debug"
         return run(executable, config, relay)
 
     with patch.dict(namespace, confirm_install=lambda _: None, run_sing_box=debug_run), \
+            patch.object(app["SpotifyRelay"], "reachable", check_reachable), \
             patch.object(sys, "frozen", True, create=True), \
             patch.object(sys, "executable", str(Path("dist/freedom/freedom").resolve())):
         return app["run_native_redirect"]()
@@ -72,10 +90,10 @@ def main():
             process = subprocess.Popen(["sudo", "-n", sys.executable, str(Path(__file__).resolve()), str(pid_path)],
                                        stdout=output, stderr=subprocess.STDOUT)
         try:
-            wait_for_status(process, log, "Starting Freedom.", 230)
+            wait_for_status(process, log, "Starting Freedom.", 315)
             wait_for_status(process, log, "sing-box started", 15)
             assert route_interface("1.1.1.1") != baseline, "Freedom did not install its normal system routes."
-            wait_for_status(process, log, SPOTIFY_READY, 160)
+            wait_for_status(process, log, SPOTIFY_READY, 60)
             check_github()
             print("GitHub is reachable with the Spotify relay active.", flush=True)
             with sync_playwright() as playwright:

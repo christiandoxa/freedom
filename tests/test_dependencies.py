@@ -152,6 +152,24 @@ class DependencyTests(unittest.TestCase):
             relay.update("sing-box", Path("relay.json"), {})
             set_mode.assert_called_once_with("SpotifyRelay")
 
+    @patch("freedom.stop_child")
+    @patch("freedom.subprocess.Popen")
+    def test_macos_does_not_install_routes_if_the_built_in_relay_exits(self, popen, stop):
+        relay = freedom.SpotifyRelay({"outbounds": [{"type": "direct", "tag": "direct"}]}, built_in=True)
+        relay_process = Mock()
+        relay_process.poll.return_value = 1
+        probe_process = popen.return_value
+        probe_process.__enter__.return_value = probe_process
+        probe_process.poll.return_value = None
+        popen.side_effect = [relay_process, probe_process]
+        with patch.object(freedom.sys, "platform", "darwin"):
+            config = freedom.sing_box_config(False, spotify_relay=relay)
+            with self.assertRaisesRegex(RuntimeError, "macOS kept its original routes"):
+                freedom.run_sing_box("sing-box", config, relay)
+        configs = [Path(entry.args[0][-1]).name for entry in popen.call_args_list]
+        self.assertEqual(configs, ["spotify-relay.json", "spotify-check.json"])
+        self.assertEqual(stop.call_args_list, [call(probe_process), call(relay_process, timeout=8)])
+
     def test_tls_modes_select_only_one_fragmentation_method(self):
         for mode, option in (("records", "tls_record_fragment"), ("packets", "tls_fragment"), ("direct", None)):
             with self.subTest(mode=mode):
