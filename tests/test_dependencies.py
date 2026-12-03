@@ -2,6 +2,7 @@ from argparse import ArgumentTypeError
 import hashlib
 from ipaddress import ip_address, ip_network
 from pathlib import Path
+from ssl import SSLCertVerificationError
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
@@ -179,6 +180,44 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(binary, str(runtime / executable))
         self.assertTrue(asset.startswith(runtime.name))
         self.assertIn(checksum, freedom.SING_BOX_SHA256.values())
+
+    def test_macos_privileged_install_uses_application_support(self):
+        with patch.object(freedom.sys, "platform", "darwin"), patch("freedom.shutil.which", return_value=None), patch(
+            "freedom.Path.is_file", return_value=False
+        ), patch("freedom.architecture", return_value="amd64"), patch(
+            "freedom.confirm_install"
+        ) as confirm, patch("freedom.install_sing_box") as install:
+            binary = Path(freedom.ensure_sing_box(privileged=True))
+        self.assertEqual(binary.parent.parent, Path("/Library/Application Support/Freedom"))
+        confirm.assert_called_once()
+        install.assert_called_once_with(binary.parent, f"{binary.parent.name}.tar.gz",
+                                        freedom.SING_BOX_SHA256["darwin-amd64"], "sing-box")
+
+    def test_macos_certificate_failure_retries_with_system_curl_and_checks_digest(self):
+        data = b"test archive"
+        url = "https://example.com/archive"
+
+        def curl(args, *, env, check, capture_output, timeout):
+            self.assertEqual(args[:2], ["/usr/bin/curl", "--disable"])
+            self.assertEqual(args[args.index("--proto") + 1], "=https")
+            self.assertEqual(args[args.index("--proto-redir") + 1], "=https")
+            self.assertNotIn("--insecure", args)
+            for name in ("CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+                self.assertNotIn(name, env)
+            Path(args[args.index("--output") + 1]).write_bytes(data)
+
+        error = URLError(SSLCertVerificationError("certificate verify failed"))
+        with TemporaryDirectory() as directory, patch.object(freedom.sys, "platform", "darwin"), patch(
+            "freedom.urlopen", side_effect=error
+        ), patch("freedom.subprocess.run", side_effect=curl), patch.dict(
+            freedom.os.environ, dict.fromkeys(("CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"), "invalid")
+        ):
+            output = Path(directory) / "archive"
+            with self.assertRaisesRegex(RuntimeError, "Checksum verification failed"):
+                freedom.download_verified(url, hashlib.sha256(b"different data").hexdigest(), output)
+            self.assertFalse(output.exists())
+            freedom.download_verified(url, hashlib.sha256(data).hexdigest(), output)
+            self.assertEqual(output.read_bytes(), data)
 
     def test_download_rejects_a_wrong_checksum(self):
         with TemporaryDirectory() as directory, patch("freedom.urlopen") as open_url:

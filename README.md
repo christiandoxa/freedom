@@ -38,6 +38,8 @@ Freedom lists missing tools and offers to install them. Enter `y` to approve.
 
 Linux requires kernel TUN support. Installing missing `sudo` from a regular account requires `su` and the system package manager. Freedom checks the SHA-256 digest of downloaded sing-box releases. Automatic binary installs support x64 and ARM64.
 
+On macOS, Freedom retries Python certificate failures with the system `/usr/bin/curl`. New administrator installs of sing-box go into `/Library/Application Support/Freedom`. The installer runs without Homebrew.
+
 For unattended runs, install the dependencies before starting Freedom.
 
 ## Manual proxy

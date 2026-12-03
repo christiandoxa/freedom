@@ -42,10 +42,18 @@ jobs:
         run: |
           "$FREEDOM_TEST_EXECUTABLE" --help
           python - <<'PY'
+          from contextlib import ExitStack
+          from ssl import SSLCertVerificationError
+          import sys
           from unittest.mock import patch
+          from urllib.error import URLError
           import freedom
 
-          with patch.object(freedom, 'confirm_install'):
+          with ExitStack() as stack:
+              stack.enter_context(patch.object(freedom, 'confirm_install'))
+              if sys.platform == 'darwin':
+                  error = URLError(SSLCertVerificationError('Test missing Python CA'))
+                  stack.enter_context(patch.object(freedom, 'urlopen', side_effect=error))
               freedom.ensure_sing_box()
           PY
           python tests/proxy_smoke.py

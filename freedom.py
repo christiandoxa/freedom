@@ -17,6 +17,8 @@ import shlex
 import shutil
 import signal
 import socket
+from ssl import SSLCertVerificationError
+from stat import S_ISLNK
 import subprocess
 import sys
 import tarfile
@@ -71,6 +73,28 @@ def confirm_install(dependencies):
         raise RuntimeError("Installation declined.")
 
 
+def download_with_macos_curl(url, destination):
+    env = os.environ.copy()
+    for name in ("CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+        env.pop(name, None)
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        archive = Path(directory) / destination.name
+        try:
+            subprocess.run(
+                ["/usr/bin/curl", "--disable", "--fail", "--silent", "--show-error", "--location",
+                 "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
+                 "--max-time", "180", "--retry", "1", "--retry-max-time", "180",
+                 "--max-filesize", str(DOWNLOAD_LIMIT), "--output", str(archive), "--", url],
+                env=env, check=True, capture_output=True, timeout=195,
+            )
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"Could not download {destination.name} with macOS curl (exit {error.returncode}).") from error
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f"Could not download {destination.name} with macOS curl. {error}") from error
+        with archive.open("rb") as stream:
+            return stream.read(DOWNLOAD_LIMIT + 1)
+
+
 def download_verified(url, expected_sha256, destination):
     for attempt in (1, 2):
         try:
@@ -80,6 +104,10 @@ def download_verified(url, expected_sha256, destination):
                 contents = response.read(DOWNLOAD_LIMIT + 1)
             break
         except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+            if sys.platform == "darwin" and isinstance(getattr(error, "reason", error), SSLCertVerificationError):
+                print("Python could not verify the download certificate. Trying macOS curl.", file=sys.stderr, flush=True)
+                contents = download_with_macos_curl(url, destination)
+                break
             if attempt == 2 or (isinstance(error, HTTPError) and error.code < 500):
                 raise RuntimeError(f"Could not download {destination.name}. {error}") from error
             print(f"Download interrupted for {destination.name}. Retrying.", file=sys.stderr, flush=True)
@@ -165,11 +193,21 @@ def ensure_sing_box(privileged=False):
     checksum = SING_BOX_SHA256.get(target)
     if checksum is None:
         raise RuntimeError("Install sing-box 1.14 or newer for this architecture.")
-    if privileged:
-        cache = Path(os.environ["ProgramFiles"]) / "Freedom" if windows else Path("/usr/local/libexec/freedom")
-    else:
+    runtime_name = f"sing-box-{SING_BOX_VERSION}-{target}"
+    if not privileged:
         cache = Path.home() / ".cache" / "freedom"
-    runtime = cache / f"sing-box-{SING_BOX_VERSION}-{target}"
+    elif windows:
+        cache = Path(os.environ["ProgramFiles"]) / "Freedom"
+    elif system == "darwin":
+        cache = Path("/Library/Application Support/Freedom")
+        previous = Path("/usr/local/libexec/freedom") / runtime_name / executable
+        if previous.is_file():
+            permissions = (entry.lstat() for entry in (previous, *previous.parents))
+            if all(info.st_uid == 0 and not (info.st_mode & 0o022) and not S_ISLNK(info.st_mode) for info in permissions):
+                return str(previous)
+    else:
+        cache = Path("/usr/local/libexec/freedom")
+    runtime = cache / runtime_name
     binary = runtime / executable
     if not binary.is_file():
         confirm_install([f"sing-box {SING_BOX_VERSION} from the verified release"])
