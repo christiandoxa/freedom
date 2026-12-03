@@ -29,7 +29,7 @@ def launch_freedom(pid_path):
     run = app["run_sing_box"]
 
     def debug_run(executable, config, relay):
-        config["log"].update(level="debug", disable_color=True)
+        config["log"]["level"] = "debug"
         return run(executable, config, relay)
 
     # Simulate Spotify's direct checks failing without changing the runner's network policy.
@@ -89,7 +89,7 @@ def main():
                 page.locator('main a[href*="/track/"], main a[href*="/artist/"]').first.wait_for(timeout=90_000)
                 print("Spotify Web Player displayed its catalog in headless Chrome.", flush=True)
                 browser.close()
-            trace = log.read_text(encoding="utf-8", errors="replace")
+            trace = re.sub(r"\x1b\[[0-9;]*m", "", log.read_text(encoding="utf-8", errors="replace"))
             requests = re.findall(r"\[(\d+) [^]]+\].*domain: open\.spotify\.com(?:[, \n]|$)", trace)
             assert any(re.search(rf"\[{request} [^]]+\].*outbound/socks\[spotify-proxy\]", trace) for request in requests), \
                 "The browser did not use the Spotify relay."
@@ -103,6 +103,8 @@ def main():
                 process.wait(timeout=25)
             for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith(STATUS_LINES):
+                    print(line, flush=True)
+                if "FATAL" in line:
                     print(line, flush=True)
             assert route_interface("1.1.1.1") == baseline, "Freedom left the system route redirected."
     check_github()
