@@ -162,7 +162,7 @@ class DependencyTests(unittest.TestCase):
         probe_process.__enter__.return_value = probe_process
         probe_process.poll.return_value = None
         popen.side_effect = [relay_process, probe_process]
-        with patch.object(freedom.sys, "platform", "darwin"):
+        with patch.object(freedom.sys, "platform", "darwin"), patch("freedom.signal"):
             config = freedom.sing_box_config(False, spotify_relay=relay)
             with self.assertRaisesRegex(RuntimeError, "macOS kept its original routes"):
                 freedom.run_sing_box("sing-box", config, relay)
