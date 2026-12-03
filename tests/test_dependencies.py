@@ -136,6 +136,22 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(connection.set_tunnel.call_args.args, ("open.spotify.com", 443))
         self.assertTrue(relay.reachable("relay"))
 
+    @patch("freedom.subprocess.Popen")
+    def test_built_in_spotify_relay_starts_and_waits_until_healthy(self, popen):
+        popen.return_value.poll.return_value = None
+        relay = freedom.SpotifyRelay({"outbounds": [{"type": "direct", "tag": "direct"}]}, built_in=True)
+        with patch.object(relay, "reachable", side_effect=[False, True]) as reachable, \
+                patch.object(relay, "set_mode", return_value=True) as set_mode:
+            for _ in range(2):
+                relay.next_probe = 0
+                relay.update("sing-box", Path("relay.json"), {})
+            popen.assert_called_once()
+            reachable.assert_called_once_with("relay")
+            set_mode.assert_not_called()
+            relay.next_probe = 0
+            relay.update("sing-box", Path("relay.json"), {})
+            set_mode.assert_called_once_with("SpotifyRelay")
+
     def test_tls_modes_select_only_one_fragmentation_method(self):
         for mode, option in (("records", "tls_record_fragment"), ("packets", "tls_fragment"), ("direct", None)):
             with self.subTest(mode=mode):

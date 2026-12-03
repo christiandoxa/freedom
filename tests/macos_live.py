@@ -17,7 +17,7 @@ from proxy_smoke import SCRIPT
 GITHUB = "https://github.com/christiandoxa/freedom"
 SPOTIFY = "https://open.spotify.com/"
 SPOTIFY_READY = "Spotify relay is ready."
-STATUS_LINES = ("Preparing", "Starting Freedom", "Built-in Spotify relay", "Spotify's direct", "Spotify relay")
+STATUS_LINES = ("Preparing", "Starting Freedom", "Starting the built-in Spotify relay", "Built-in Spotify relay", "Spotify relay")
 
 
 def launch_freedom(pid_path):
@@ -25,16 +25,13 @@ def launch_freedom(pid_path):
     namespace = app["main"].__globals__
     assert app["read_spotify_relay"]() is None
     Path(pid_path).write_text(str(os.getpid()), encoding="ascii")
-    reachable = app["SpotifyRelay"].reachable
     run = app["run_sing_box"]
 
     def debug_run(executable, config, relay):
         config["log"]["level"] = "debug"
         return run(executable, config, relay)
 
-    # Simulate Spotify's direct checks failing without changing the runner's network policy.
-    with patch.object(app["SpotifyRelay"], "reachable", lambda relay, route: route != "direct" and reachable(relay, route)), \
-            patch.dict(namespace, confirm_install=lambda _: None, run_sing_box=debug_run), \
+    with patch.dict(namespace, confirm_install=lambda _: None, run_sing_box=debug_run), \
             patch.object(sys, "frozen", True, create=True), \
             patch.object(sys, "executable", str(Path("dist/freedom/freedom").resolve())):
         return app["run_native_redirect"]()
@@ -78,9 +75,9 @@ def main():
             wait_for_status(process, log, "Starting Freedom.", 230)
             wait_for_status(process, log, "sing-box started", 15)
             assert route_interface("1.1.1.1") != baseline, "Freedom did not install its normal system routes."
-            check_github()
-            print("GitHub is reachable through system routing.", flush=True)
             wait_for_status(process, log, SPOTIFY_READY, 160)
+            check_github()
+            print("GitHub is reachable with the Spotify relay active.", flush=True)
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(channel="chrome", headless=True)
                 page = browser.new_page()

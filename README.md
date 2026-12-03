@@ -48,13 +48,13 @@ Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at 
 
 ## Spotify Desktop and Web Player
 
-Freedom generates a temporary Spotify relay profile automatically on Linux, macOS, and Windows when there is no local profile. It uses the [Tor Expert Bundle](https://www.torproject.org/download/tor/) and [RiseupVPN](https://riseup.net/vpn) to prepare the route. If you run from source, Freedom offers to download the verified Tor bundle when needed. The standalone package includes it. If the built-in route cannot be prepared, Freedom starts with ordinary routing.
+Freedom generates a temporary Spotify relay profile automatically on Linux, macOS, and Windows when there is no local profile. It uses the [Tor Expert Bundle](https://www.torproject.org/download/tor/) and [RiseupVPN](https://riseup.net/vpn) to prepare the route. The built-in relay carries Spotify traffic once Spotify Desktop and Web Player checks pass. Freedom starts with ordinary routing if setup fails. If you run from source, Freedom offers to download the verified Tor bundle when needed. The standalone package includes it.
 
 To use your own relay, supply a trusted [sing-box JSON profile](https://sing-box.sagernet.org/configuration/) with an outbound or endpoint that can reach Spotify and set `route.final` to its tag. Use absolute paths for any files the profile needs. Freedom supplies an authenticated loopback SOCKS listener and runs the profile with administrator privileges.
 
 Place the profile at `/etc/freedom/spotify-relay.json` on Linux or macOS, with the file and directories writable only by root. On Windows, use `%ProgramFiles%\Freedom\spotify-relay.json` in an administrator-protected directory. Freedom reads it when started normally. To select a profile for one run, use `./freedom.py --spotify-relay /path/to/relay.json`, or pass the same option to the standalone executable.
 
-On Linux, macOS, and Windows, Freedom checks Spotify over the direct route. After two failed checks, it starts the relay and waits for Spotify to respond. The active relay carries Spotify Desktop TCP traffic and recognized Web Player domains. Reload `open.spotify.com` if the browser already attempted to connect. Freedom keeps the relay active until it stops or the relay exits. Ordinary routing continues while the relay starts or retries.
+For a local Spotify profile, Freedom starts the relay after two failed direct checks and waits for Spotify to respond. The active relay carries Spotify Desktop TCP traffic and recognized Web Player domains. Reload `open.spotify.com` after the terminal reports that the relay is ready if the browser already attempted to connect. Freedom keeps the relay active until it stops or the relay exits. Ordinary routing continues while the relay starts or retries.
 
 If the profile needs a separate foreground program, add a top-level `bootstrap` array with the executable's absolute path followed by its arguments. Freedom starts that program with the relay and stops both at the end of the session.
 
@@ -73,4 +73,4 @@ Use `--spotify-proxy URL` to select a trusted proxy for Spotify Desktop and Web 
 
 GitHub Actions checks installation prompts, local proxy requests, and IPv4 and IPv6 TUN routing on Linux, macOS, and Windows. Each OS also tests relay selection by process and web hostname, TCP and UDP forwarding on ports other than 443, and route cleanup.
 
-The release workflow builds and tests each standalone archive on its target OS and CPU. Pushing a `v*` tag publishes the archives and their SHA-256 checksums.
+The release workflow builds and tests each standalone archive on its target OS and CPU. A manual run also verifies Spotify in headless Chrome with system routing active on Mac Intel and Apple Silicon. Pushing a `v*` tag publishes the archives and their SHA-256 checksums.

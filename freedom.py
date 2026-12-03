@@ -655,16 +655,15 @@ def built_in_spotify_relay(backend):
 
         profile = riseup_profile(directory, gateways, credentials, socks_port)
         profile.update(bootstrap=command, bootstrap_bypass=[str(tor), str(lyrebird)])
-        relay = SpotifyRelay(profile)
+        relay = SpotifyRelay(profile, built_in=True)
         relay.bootstrap = bootstrap
         relay.bootstrap_directory = tor.parent
         relay.bootstrap_environment = tor_environment(tor)
-        relay.check_web_player = True
         yield relay
 
 
 class SpotifyRelay:
-    def __init__(self, config):
+    def __init__(self, config, *, built_in=False):
         with socket.socket() as control, socket.socket() as probe, socket.socket() as relay:
             for listener in (control, probe, relay):
                 listener.bind(("127.0.0.1", 0))
@@ -685,7 +684,7 @@ class SpotifyRelay:
         self.bootstrap = None
         self.bootstrap_directory = None
         self.bootstrap_environment = None
-        self.check_web_player = False
+        self.built_in = built_in
         self.process = None
         self.next_probe = monotonic() + 2
         self.startup_deadline = 0
@@ -716,7 +715,7 @@ class SpotifyRelay:
 
     def reachable(self, route):
         auth = b64encode(f"{route}:{self.secret}".encode()).decode()
-        probes = (*SPOTIFY_PROBES, *SPOTIFY_WEB_PROBES) if route == "direct" or self.check_web_player else SPOTIFY_PROBES
+        probes = (*SPOTIFY_PROBES, *SPOTIFY_WEB_PROBES) if route == "direct" or self.built_in else SPOTIFY_PROBES
         for host, path, statuses in probes:
             connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=4 if route == "direct" else 6)
             try:
@@ -766,25 +765,29 @@ class SpotifyRelay:
                 self.next_probe = monotonic() + 20
                 print("Spotify relay did not become ready. Continuing with the direct connection.", flush=True)
             return
-        if self.reachable("direct"):
-            self.failures = 0
-            self.next_probe = monotonic() + 20
-            return
-        self.failures += 1
-        if self.failures >= 2:
-            self.failures = 0
-            self.startup_deadline = monotonic() + 240
-            print("Spotify's direct connection failed. Starting the configured relay.", flush=True)
-            options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                if self.bootstrap_command and (self.bootstrap is None or self.bootstrap.poll() is not None):
-                    self.bootstrap = subprocess.Popen(self.bootstrap_command, cwd=self.bootstrap_directory,
-                                                      env=self.bootstrap_environment, **options)
-                self.process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
-            except OSError:
-                self.close()
+        if self.built_in:
+            print("Starting the built-in Spotify relay.", flush=True)
+        else:
+            if self.reachable("direct"):
+                self.failures = 0
                 self.next_probe = monotonic() + 20
-                print("Could not start the Spotify relay. Continuing with the direct connection.", flush=True)
+                return
+            self.failures += 1
+            if self.failures < 2:
+                return
+            print("Spotify's direct connection failed. Starting the configured relay.", flush=True)
+        self.failures = 0
+        self.startup_deadline = monotonic() + 240
+        options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            if self.bootstrap_command and (self.bootstrap is None or self.bootstrap.poll() is not None):
+                self.bootstrap = subprocess.Popen(self.bootstrap_command, cwd=self.bootstrap_directory,
+                                                  env=self.bootstrap_environment, **options)
+            self.process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
+        except OSError:
+            self.close()
+            self.next_probe = monotonic() + 20
+            print("Could not start the Spotify relay. Continuing with the direct connection.", flush=True)
 
     def close(self):
         try:
