@@ -122,16 +122,21 @@ class DependencyTests(unittest.TestCase):
             with self.subTest(wanted=wanted):
                 observed = []
                 workers = []
+                relay_started = False
 
                 def connect_egress(_handler, host, port, path, _timeout):
+                    nonlocal relay_started
                     self.assertEqual((host, port), ("8.8.8.8", 443))
+                    refused = path != wanted or (path == "relay" and not relay_started)
+                    if path == "relay":
+                        relay_started = True
                     upstream, server = socket.socketpair()
 
                     def receive():
                         with server:
                             server.settimeout(5)
                             first = freedom.read_bytes(server, len(hello))
-                            if path != wanted:
+                            if refused:
                                 server.settimeout(0.05)
                                 later = b""
                                 with suppress(TimeoutError):
@@ -147,7 +152,7 @@ class DependencyTests(unittest.TestCase):
                     worker.start()
                     return Mock(sock=upstream, close=upstream.close)
 
-                with patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                with patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), patch("freedom.sleep"), \
                         freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret), \
                         closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
                     auth = b64encode(f"freedom:{secret}".encode()).decode()
@@ -159,6 +164,8 @@ class DependencyTests(unittest.TestCase):
                     for worker in workers:
                         worker.join(timeout=5)
                     expected_paths = [(path, hello, b"") for path in routes[:routes.index(wanted)]]
+                    if wanted == "relay":
+                        expected_paths.append((wanted, hello, b""))
                     expected_paths.append((wanted, hello, client_data))
                     self.assertEqual(observed, expected_paths)
 

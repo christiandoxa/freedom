@@ -634,12 +634,25 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                     if selected is None:
                         attempt(target.hostname, "fragmented", 3)
                         selected, response = first_response(candidates, 8)
-                    if selected is None and self.server.relay is not None:
-                        address = relay_destination(target.hostname, hello, self.server.relay.ipv4_only,
-                                                    self.server.excluded_routes)
+                    relay = self.server.relay
+                    if selected is None and relay is not None and relay.available:
+                        address = relay_destination(target.hostname, hello, relay.ipv4_only, self.server.excluded_routes)
                         if address is not None:
-                            attempt(address, "relay", 12)
-                            selected, response = first_response(candidates, 12)
+                            for candidate in candidates:
+                                candidate.close()
+                            candidates.clear()
+                            # The relay listener can open before the VPN tunnel is ready.
+                            deadline = monotonic() + 15
+                            for delay in (0, 1, 2, 4, 7):
+                                if delay:
+                                    sleep(min(delay, max(0, deadline - monotonic())))
+                                remaining = deadline - monotonic()
+                                if remaining <= 0 or not relay.available:
+                                    break
+                                attempt(address, "relay", remaining)
+                                selected, response = first_response(candidates, max(0, deadline - monotonic()))
+                                if selected is not None:
+                                    break
                 else:
                     selected, response = (candidates[0] if candidates else None), b""
                 if selected is None:
@@ -866,6 +879,7 @@ class Relay:
         self.bootstrap = self.config.pop("bootstrap", None)
         self.bootstrap_bypass = self.config.pop("bootstrap_bypass", [])
         self.ipv4_only = self.config.pop("ipv4_only", False)
+        self.process = None
         port = loopback_port()
         secret = token_hex(24)
         self.config["inbounds"] = [{
@@ -890,7 +904,16 @@ class Relay:
                 children.callback(stop_child, bootstrap, 8)
             process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
             children.callback(stop_child, process, 8)
-            yield process
+            self.process = process
+            try:
+                yield process
+            finally:
+                self.process = None
+
+    @property
+    def available(self):
+        process = self.process
+        return process is not None and process.poll() is None
 
 
 def run_sing_box(executable, config, relay=None):
