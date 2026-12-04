@@ -1,9 +1,14 @@
 from argparse import ArgumentTypeError
+from base64 import b64encode
+from contextlib import closing, suppress
 import hashlib
+from http.client import HTTPConnection
 from ipaddress import ip_address, ip_network
 from pathlib import Path
+import socket
 from ssl import SSLCertVerificationError
 from tempfile import TemporaryDirectory
+from threading import Thread
 import unittest
 from unittest.mock import Mock, call, patch
 from urllib.error import URLError
@@ -189,6 +194,53 @@ class DependencyTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 rules = freedom.sing_box_config(proxy_only=False, tls_mode=mode)["route"]["rules"]
                 self.assertEqual(rules[:-1], [sniff, reject])
+
+    def test_automatic_tls_retries_only_the_client_hello(self):
+        hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+        client_data = b"later client data"
+        server_response = b"server response"
+        for direct_fails in (False, True):
+            with self.subTest(direct_fails=direct_fails):
+                observed = []
+                workers = []
+
+                def connect_egress(_handler, _target, path, _timeout):
+                    upstream, server = socket.socketpair()
+
+                    def receive():
+                        with server:
+                            server.settimeout(5)
+                            first = freedom.read_bytes(server, len(hello))
+                            if direct_fails and path == "direct":
+                                server.settimeout(0.05)
+                                later = b""
+                                with suppress(TimeoutError):
+                                    later = server.recv(len(client_data))
+                            else:
+                                server.sendall(server_response)
+                                later = freedom.read_bytes(server, len(client_data))
+                                server.sendall(later)
+                            observed.append((path, first, later))
+
+                    worker = Thread(target=receive, daemon=True)
+                    workers.append(worker)
+                    worker.start()
+                    return Mock(sock=upstream, close=upstream.close)
+
+                with patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                        freedom.adaptive_tls_listener() as (port, _, secret), \
+                        closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                    auth = b64encode(f"freedom:{secret}".encode()).decode()
+                    client.set_tunnel("198.51.100.2", 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+                    client.connect()
+                    client.sock.sendall(hello + client_data)
+                    expected = server_response + client_data
+                    self.assertEqual(freedom.read_bytes(client.sock, len(expected)), expected)
+                    for worker in workers:
+                        worker.join(timeout=5)
+                    expected_paths = [("direct", hello, b""), ("fragmented", hello, client_data)] if direct_fails \
+                        else [("direct", hello, client_data)]
+                    self.assertEqual(observed, expected_paths)
 
     @patch("freedom.socket.socket")
     def test_tun_uses_ipv6_only_when_the_system_has_an_outbound_route(self, socket):

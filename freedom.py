@@ -3,16 +3,19 @@
 
 import argparse
 from base64 import b64encode
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 import ctypes
 import hashlib
+from hmac import compare_digest
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_network
 import json
 import os
 from pathlib import Path
 import platform
 from secrets import token_hex
+from selectors import DefaultSelector, EVENT_READ
 import shlex
 import shutil
 import signal
@@ -23,6 +26,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from threading import Thread
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -409,7 +413,8 @@ def has_ipv6_route():
     return True
 
 
-def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_routes=(), *, spotify_relay=None, ipv6=True):
+def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_routes=(), *, spotify_relay=None, ipv6=True,
+                    adaptive_tls=None):
     if proxy_only:
         inbound = {"type": "http", "listen": "127.0.0.1", "listen_port": PORT}
     else:
@@ -476,15 +481,183 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
         rules.append({"network": "tcp", "domain_suffix": SPOTIFY_DOMAINS, "action": "route", "outbound": "spotify-proxy"})
         if spotify_relay is not None:
             spotify_relay.configure(config)
+    if adaptive_tls is not None:
+        listener, egress, secret = adaptive_tls
+        config["inbounds"].append({
+            "type": "http", "tag": "adaptive-egress", "listen": "127.0.0.1", "listen_port": egress,
+            "users": [{"username": path, "password": secret} for path in ("direct", "fragmented")],
+        })
+        config["outbounds"].append({
+            "type": "http", "tag": "adaptive-tls", "server": "127.0.0.1", "server_port": listener,
+            "inet4_bind_address": "127.0.0.1", "username": "freedom", "password": secret,
+        })
+        rules[:0] = [
+            {"inbound": "adaptive-egress", "auth_user": "fragmented", "action": "route", "outbound": "direct",
+             "tls_record_fragment": True},
+            {"inbound": "adaptive-egress", "action": "route", "outbound": "direct"},
+        ]
+        rules.extend([
+            {"network": "tcp", "action": "sniff", "sniffer": ["tls"], "timeout": "120ms"},
+            {"network": "tcp", "protocol": "tls", "action": "route", "outbound": "adaptive-tls"},
+        ])
+    if not proxy_only and (fragment or adaptive_tls is not None):
+        # Give browsers a fast fallback to the TCP path.
+        rules.extend([
+            {"network": "udp", "port": 443, "action": "sniff", "sniffer": ["quic"]},
+            {"network": "udp", "port": 443, "protocol": "quic", "action": "reject", "no_drop": True},
+        ])
     if fragment:
-        if not proxy_only:
-            # Give clients a fast fallback to the TCP handshake that Freedom can fragment.
-            rules.extend([
-                {"network": "udp", "port": 443, "action": "sniff", "sniffer": ["quic"]},
-                {"network": "udp", "port": 443, "protocol": "quic", "action": "reject", "no_drop": True},
-            ])
         rules.append({"network": "tcp", "action": "route-options", fragment: True})
     return config
+
+
+def read_bytes(stream, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.recv(size - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def read_tls_start(stream):
+    header = read_bytes(stream, 5)
+    if len(header) != 5 or header[:2] != b"\x16\x03":
+        return header, False
+    length = int.from_bytes(header[3:5], "big")
+    if not 4 <= length <= 16384:
+        return header, False
+    payload = read_bytes(stream, length)
+    # Retry only a complete ClientHello by itself, leaving any early data unread.
+    replayable = len(payload) == length and payload[0] == 1 and int.from_bytes(payload[1:4], "big") == length - 4
+    return header + payload, replayable
+
+
+def first_response(streams, timeout):
+    deadline = monotonic() + timeout
+    with DefaultSelector() as selector:
+        for stream in streams:
+            selector.register(stream, EVENT_READ)
+        while streams:
+            ready = selector.select(max(0, deadline - monotonic()))
+            if not ready:
+                break
+            for key, _ in ready:
+                stream = key.fileobj
+                try:
+                    data = stream.recv(16384)
+                except OSError:
+                    data = b""
+                if data:
+                    return stream, data
+                selector.unregister(stream)
+                stream.close()
+                streams.remove(stream)
+    return None, b""
+
+
+def forward_stream(source, destination):
+    try:
+        while data := source.recv(65536):
+            destination.sendall(data)
+    except OSError:
+        for stream in (source, destination):
+            with suppress(OSError):
+                stream.shutdown(socket.SHUT_RDWR)
+    else:
+        with suppress(OSError):
+            destination.shutdown(socket.SHUT_WR)
+
+
+class TLSFallbackHandler(BaseHTTPRequestHandler):
+    rbufsize = 0
+    timeout = 12
+
+    def log_message(self, *_):
+        pass
+
+    def connect_egress(self, target, user, timeout):
+        connection = HTTPConnection("127.0.0.1", self.server.egress_port, timeout=timeout)
+        token = b64encode(f"{user}:{self.server.secret}".encode("ascii")).decode("ascii")
+        try:
+            connection.set_tunnel(target.hostname, target.port, headers={"Proxy-Authorization": f"Basic {token}"})
+            connection.connect()
+        except (OSError, HTTPException):
+            connection.close()
+            raise
+        return connection
+
+    def do_CONNECT(self):
+        self.close_connection = True
+        authorization = self.headers.get("Proxy-Authorization", "").encode("latin-1")
+        if not compare_digest(authorization, self.server.authorization):
+            self.send_error(407)
+            return
+        try:
+            target = urlsplit(f"//{self.path}")
+            if not target.hostname or not target.port or target.username or target.path or target.query or target.fragment:
+                raise ValueError("Invalid CONNECT destination")
+        except ValueError:
+            self.send_error(400)
+            return
+
+        with ExitStack() as connections:
+            try:
+                direct = connections.enter_context(closing(self.connect_egress(target, "direct", 11))).sock
+            except (OSError, HTTPException):
+                self.send_error(502)
+                return
+            self.send_response_only(200, "Connection established")
+            self.end_headers()
+            try:
+                hello, replayable = read_tls_start(self.connection)
+                candidates = []
+                try:
+                    direct.sendall(hello)
+                    candidates.append(direct)
+                except OSError:
+                    direct.close()
+                selected, response = direct, b""
+                if replayable:
+                    selected, response = first_response(candidates, 1.5)
+                    if selected is None:
+                        with suppress(OSError, HTTPException):
+                            fragmented = connections.enter_context(closing(self.connect_egress(target, "fragmented", 3))).sock
+                            fragmented.sendall(hello)
+                            candidates.append(fragmented)
+                        selected, response = first_response(candidates, 8)
+                    if selected is None:
+                        return
+                elif not candidates:
+                    return
+                for candidate in candidates:
+                    if candidate is not selected:
+                        candidate.close()
+                self.connection.settimeout(None)
+                selected.settimeout(None)
+                self.connection.sendall(response)
+                download = Thread(target=forward_stream, args=(selected, self.connection), daemon=True)
+                download.start()
+                forward_stream(self.connection, selected)
+                download.join()
+            except OSError:
+                return
+
+
+@contextmanager
+def adaptive_tls_listener():
+    with ThreadingHTTPServer(("127.0.0.1", 0), TLSFallbackHandler) as server:
+        server.egress_port = loopback_port()
+        server.secret = token_hex(24)
+        server.authorization = b"Basic " + b64encode(f"freedom:{server.secret}".encode("ascii"))
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+        thread.start()
+        try:
+            yield server.server_port, server.egress_port, server.secret
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def read_spotify_relay(profile=None):
@@ -903,11 +1076,11 @@ def run_sing_box(executable, config, relay=None):
             signal.signal(signum, handler)
 
 
-def run_native_redirect(spotify_proxy=None, tls_mode="records", relay_profile=None):
+def run_native_redirect(spotify_proxy=None, tls_mode="auto", relay_profile=None):
     flags = ["--spotify-proxy", spotify_proxy.geturl()] if spotify_proxy else []
     if relay_profile is not None:
         flags.extend(["--spotify-relay", str(relay_profile.absolute())])
-    if tls_mode != "records":
+    if tls_mode != "auto":
         flags.extend(["--tls-mode", tls_mode])
     if sys.platform == "win32":
         shell = ctypes.windll.shell32
@@ -935,8 +1108,9 @@ def run_native_redirect(spotify_proxy=None, tls_mode="records", relay_profile=No
             except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError, tarfile.TarError) as error:
                 print(f"Built-in Spotify relay setup failed. Continuing with the direct route. {error}",
                       file=sys.stderr, flush=True)
+        adaptive = resources.enter_context(adaptive_tls_listener()) if tls_mode == "auto" else None
         config = sing_box_config(False, spotify_proxy, tls_mode, existing_route_prefixes(),
-                                 spotify_relay=relay, ipv6=has_ipv6_route())
+                                 spotify_relay=relay, ipv6=has_ipv6_route(), adaptive_tls=adaptive)
         return run_sing_box(backend, config, relay)
 
 
@@ -948,8 +1122,8 @@ def main():
                       help="Route Spotify Desktop and Web Player through an HTTPS or local SOCKS5 proxy.")
     mode.add_argument("--spotify-relay", type=Path, metavar="FILE",
                       help="Start a configured sing-box relay when Spotify cannot connect directly.")
-    parser.add_argument("--tls-mode", choices=("records", "packets", "direct"), default="records",
-                        help="Use TLS record or TCP packet fragmentation, or forward TLS directly (default: records).")
+    parser.add_argument("--tls-mode", choices=("records", "packets", "direct"),
+                        help="Override automatic TLS handling with records, packets, or direct connections.")
     options = parser.parse_args()
 
     if sys.platform not in ("linux", "darwin", "win32"):
@@ -965,8 +1139,8 @@ def main():
             else:
                 os.environ["LD_LIBRARY_PATH"] = original
     if options.proxy_only:
-        return run_sing_box(ensure_sing_box(), sing_box_config(proxy_only=True, tls_mode=options.tls_mode))
-    return run_native_redirect(options.spotify_proxy, options.tls_mode, options.spotify_relay)
+        return run_sing_box(ensure_sing_box(), sing_box_config(proxy_only=True, tls_mode=options.tls_mode or "records"))
+    return run_native_redirect(options.spotify_proxy, options.tls_mode or "auto", options.spotify_relay)
 
 
 if __name__ == "__main__":

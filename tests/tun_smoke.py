@@ -101,6 +101,7 @@ def main():
     with TemporaryDirectory() as directory:
         server_tls, client_tls = tls_contexts(directory)
         with ExitStack() as stack:
+            adaptive = stack.enter_context(APP["adaptive_tls_listener"]())
             http_port = stack.enter_context(serve_origin())
             tls_port = stack.enter_context(serve_origin(server_tls))
             udp_port = stack.enter_context(serve_udp())
@@ -113,7 +114,8 @@ def main():
                      "override_address": "127.0.0.1", "override_port": relay_port},
                 ]},
             })
-            config = APP["sing_box_config"](False, system_routes=[BYPASS_ROUTES[-1]], spotify_relay=relay)
+            config = APP["sing_box_config"](False, tls_mode="auto", system_routes=[BYPASS_ROUTES[-1]],
+                                          spotify_relay=relay, adaptive_tls=adaptive)
 
             # Limit the routed destinations to test networks on the hosted runner.
             config["inbounds"][0]["route_address"] = TEST_ROUTES + BYPASS_ROUTES
@@ -122,6 +124,11 @@ def main():
             desktop_rule.update(process_name=[Path(sys.executable).resolve().name, "Python"], port=TLS_PORT)
             origins = [("tcp", HTTP_PORT, http_port), ("tcp", TLS_PORT, tls_port),
                        ("tcp", WEB_PORT, tls_port), ("udp", UDP_PORT, udp_port), ("udp", WEB_PORT, udp_port)]
+            config["route"]["rules"][:0] = [
+                {"inbound": "adaptive-egress", "port": external, "action": "route-options",
+                 "override_address": "127.0.0.1", "override_port": origin}
+                for network, external, origin in origins if network == "tcp"
+            ]
             for network, external, origin in origins:
                 config["route"]["rules"].append({
                     "network": network, "port": external, "action": "route-options",

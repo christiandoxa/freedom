@@ -1,8 +1,8 @@
 # Freedom
 
-Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. The routing covers TCP and UDP ports without an IP or domain list. TLS record fragmentation applies to TCP ClientHello messages carrying a hostname on any port. Other traffic uses direct forwarding. Connectivity depends on the network and destination.
+Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. With default settings, Freedom tries ordinary TLS first. When the connection closes or stalls before the server responds, Freedom can retry a complete ClientHello over the same route using TLS record fragmentation. It leaves later client data queued until a route responds. The automatic TLS choice uses the connection outcome.
 
-In TUN mode, TLS fragmentation rejects detected QUIC traffic on UDP port 443 so browsers can retry HTTPS over TCP. `--tls-mode direct` allows QUIC through the ordinary route.
+In the default TUN mode, browsers can fall back to HTTPS over TCP when QUIC is detected on UDP port 443. Use `--tls-mode direct` for services that require QUIC.
 
 ## Standalone releases
 
@@ -32,7 +32,7 @@ The default mode requests administrator privileges and runs in the foreground. P
 
 Freedom keeps private, shared, link-local, and local multicast destinations on the system route. It also preserves specific routes present when it starts, including routes installed by a VPN. Existing DNS settings remain in use. Restart Freedom after connecting a VPN that adds new routes. [sing-box TUN documentation](https://sing-box.sagernet.org/configuration/inbound/tun/)
 
-Freedom defaults to `--tls-mode records`. Use `--tls-mode packets` for TCP packet fragmentation or `--tls-mode direct` to forward TLS handshakes intact. [sing-box TLS fragmentation](https://sing-box.sagernet.org/configuration/route/rule_action/#tls_fragment)
+Run Freedom without options to choose the TLS route automatically. Use `--tls-mode records` or `--tls-mode packets` to force fragmentation, or `--tls-mode direct` to forward TLS intact. Proxy-only mode defaults to TLS record fragmentation. [sing-box TLS fragmentation](https://sing-box.sagernet.org/configuration/route/rule_action/#tls_fragment)
 
 ## Dependency setup
 
