@@ -341,6 +341,14 @@ def route_lock():
         yield
 
 
+def windows_route_entries(version):
+    netsh = Path(os.environ["SystemRoot"]) / "System32/netsh.exe"
+    output = subprocess.check_output([str(netsh), "interface", f"ipv{version}", "show", "route", "store=active"],
+                                     encoding="ascii", errors="replace", timeout=10)
+    return [(fields[3], fields[4]) for fields in map(str.split, output.splitlines())
+            if len(fields) >= 5 and "/" in fields[3] and fields[4].isdigit()]
+
+
 def existing_route_prefixes():
     try:
         if sys.platform == "linux":
@@ -354,12 +362,7 @@ def existing_route_prefixes():
             output = subprocess.check_output(["/usr/sbin/netstat", "-rnW"], text=True, timeout=5)
             destinations = [line.split()[0] for line in output.splitlines() if line.strip()]
         else:
-            powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-            output = subprocess.check_output([
-                str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-                "Get-NetRoute -PolicyStore ActiveStore -ErrorAction Stop | Select-Object -ExpandProperty DestinationPrefix",
-            ], text=True, timeout=10)
-            destinations = output.splitlines()
+            destinations = [prefix for version in (4, 6) for prefix, _ in windows_route_entries(version)]
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         print("Could not read existing routes. Private networks still use system routing.", file=sys.stderr, flush=True)
         return []

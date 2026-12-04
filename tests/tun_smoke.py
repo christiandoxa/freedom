@@ -28,16 +28,13 @@ WEB_PORT = 443
 WEB_HOST = "open.spotify.com"
 RELAY_BODY = b"response through the relay\n"
 WINDOWS = sys.platform == "win32"
+APP = runpy.run_path(str(SCRIPT))
 
 
 def route_device(address, prefix):
     if WINDOWS:
-        command = [
-            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-            f"Get-NetRoute -DestinationPrefix '{prefix}' -ErrorAction SilentlyContinue | "
-            "Select-Object -ExpandProperty InterfaceIndex",
-        ]
-        return subprocess.run(command, capture_output=True, text=True, timeout=30).stdout.strip()
+        entries = APP["windows_route_entries"](ip_address(address).version)
+        return "\n".join(sorted(index for destination, index in entries if destination == prefix))
     if sys.platform == "darwin":
         family = "-inet6" if ":" in address else "-inet"
         result = subprocess.run(["/sbin/route", "-n", "get", family, address], capture_output=True, text=True, timeout=5)
@@ -100,7 +97,6 @@ def main():
     if sys.platform == "linux":
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     executable = os.environ["FREEDOM_TEST_BACKEND"]
-    application = runpy.run_path(str(SCRIPT))
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
     with TemporaryDirectory() as directory:
         server_tls, client_tls = tls_contexts(directory)
@@ -109,7 +105,7 @@ def main():
             tls_port = stack.enter_context(serve_origin(server_tls))
             udp_port = stack.enter_context(serve_udp())
             relay_port = stack.enter_context(serve_origin(server_tls, RELAY_BODY))
-            relay = application["SpotifyRelay"]({
+            relay = APP["SpotifyRelay"]({
                 "outbounds": [{"type": "direct", "tag": "direct"}], "ipv4_only": True,
                 "route": {"auto_detect_interface": False, "rules": [
                     {"ip_version": 6, "action": "reject", "no_drop": True},
@@ -117,7 +113,7 @@ def main():
                      "override_address": "127.0.0.1", "override_port": relay_port},
                 ]},
             })
-            config = application["sing_box_config"](False, system_routes=[BYPASS_ROUTES[-1]], spotify_relay=relay)
+            config = APP["sing_box_config"](False, system_routes=[BYPASS_ROUTES[-1]], spotify_relay=relay)
 
             # Limit the routed destinations to test networks on the hosted runner.
             config["inbounds"][0]["route_address"] = TEST_ROUTES + BYPASS_ROUTES
@@ -167,7 +163,6 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) == 3:
-        application = runpy.run_path(str(SCRIPT))
         config = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-        raise SystemExit(application["run_sing_box"](sys.argv[1], config))
+        raise SystemExit(APP["run_sing_box"](sys.argv[1], config))
     main()

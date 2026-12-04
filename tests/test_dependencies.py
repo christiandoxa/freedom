@@ -219,9 +219,13 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(freedom.existing_route_prefixes(), ["192.0.2.0/24", "203.0.113.0/24", "fe80::/64"])
 
     def test_windows_preserves_active_specific_routes(self):
-        routes = "0.0.0.0/0\n198.51.100.0/24\n::/0\n2001:db8:a::/64\n"
+        heading = "Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name\n"
+        routes = [heading + "No  Manual  0  0.0.0.0/0       12  192.0.2.1\n"
+                  "No  Manual  5  198.51.100.0/24  14  Ethernet\n",
+                  heading + "No  Manual  0  ::/0            12  fe80::1\n"
+                  "No  Manual  5  2001:db8:a::/64  14  Ethernet\n"]
         with patch.object(freedom.sys, "platform", "win32"), patch.dict(freedom.os.environ, {"SystemRoot": "Windows"}), patch(
-            "freedom.subprocess.check_output", return_value=routes
+            "freedom.subprocess.check_output", side_effect=routes
         ):
             self.assertEqual(freedom.existing_route_prefixes(), ["198.51.100.0/24", "2001:db8:a::/64"])
 
