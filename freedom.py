@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -592,18 +592,56 @@ def read_tls_start(stream):
     return header + payload, replayable
 
 
-def first_response(streams, client, timeout, *, wait_when_empty=False):
+@contextmanager
+def pending_tls_dial(dial):
+    ready, signal = socket.socketpair()
+    lock = Lock()
+    result = None
+
+    def connect():
+        nonlocal result
+        # Closing the signal socket wakes the selector when the dial finishes.
+        with signal:
+            upstream = dial()
+            with lock:
+                if ready.fileno() >= 0:
+                    result = upstream
+                elif upstream is not None:
+                    upstream.close()
+
+    def take():
+        nonlocal result
+        with lock:
+            upstream, result = result, None
+            return upstream
+
+    with ready, signal:
+        try:
+            Thread(target=connect, daemon=True).start()
+            yield ready, take
+        finally:
+            with lock:
+                ready.close()
+                if result is not None:
+                    result.close()
+
+
+def first_response(streams, client, timeout, *, wait_when_empty=False, dial_ready=None):
     deadline = monotonic() + timeout
     with DefaultSelector() as selector:
         selector.register(client, EVENT_READ)
         for stream in streams:
             selector.register(stream, EVENT_READ)
-        while (streams or wait_when_empty) and selector.get_map():
+        if dial_ready is not None:
+            selector.register(dial_ready, EVENT_READ)
+        while (streams or wait_when_empty or dial_ready is not None) and selector.get_map():
             ready = selector.select(max(0, deadline - monotonic()))
             if not ready:
                 break
             for key, _ in ready:
                 stream = key.fileobj
+                if stream is dial_ready:
+                    return stream, b""
                 if stream is client:
                     if not client.recv(1, socket.MSG_PEEK):
                         raise ConnectionAbortedError("Client closed during the TLS handshake.")
@@ -698,14 +736,19 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             raise
         return connection
 
-    def select_tls_stream(self, host, hello, candidates, attempt):
+    def select_tls_stream(self, host, hello, candidates, dial, start):
         grace = 1.5
         same_route_timeout = 8
         selected, response = first_response(candidates, self.connection, grace)
         if selected is not None:
             return selected, response
 
-        attempt(host, "fragmented", 3)
+        with pending_tls_dial(lambda: dial(host, "fragmented", 3)) as (ready, take):
+            selected, response = first_response(candidates, self.connection, 3, dial_ready=ready)
+            if selected is ready:
+                start(take())
+            elif selected is not None:
+                return selected, response
         relay = self.server.relay
         if relay is None or not relay.available:
             return first_response(candidates, self.connection, same_route_timeout)
@@ -720,21 +763,33 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
         if selected is not None:
             return selected, response
 
-        # Keep both original-route attempts eligible while the relay connects.
         relay_stream = None
+        ready = None
         deadline = monotonic() + 15
-        for interval in (1, 2, 4, 7, 1):
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                break
-            if not relay.available:
-                return first_response(candidates, self.connection, remaining)
-            if relay_stream not in candidates:
-                relay_stream = attempt(address, "relay", remaining)
-            selected, response = first_response(candidates, self.connection, min(interval, max(0, deadline - monotonic())),
-                                                wait_when_empty=True)
-            if selected is not None:
-                return selected, response
+        with ExitStack() as relay_dial:
+            for interval in (1, 2, 4, 7, 1):
+                now = monotonic()
+                remaining = deadline - now
+                if remaining <= 0:
+                    break
+                if not relay.available:
+                    relay_dial.close()
+                    return first_response(candidates, self.connection, remaining)
+                if ready is None and relay_stream not in candidates:
+                    ready, take = relay_dial.enter_context(
+                        pending_tls_dial(lambda remaining=remaining: dial(address, "relay", remaining))
+                    )
+                until = min(deadline, now + interval)
+                selected, response = first_response(candidates, self.connection, max(0, until - monotonic()),
+                                                    wait_when_empty=True, dial_ready=ready)
+                if ready is not None and selected is ready:
+                    relay_stream = start(take())
+                    relay_dial.close()
+                    ready = None
+                    selected, response = first_response(candidates, self.connection, max(0, until - monotonic()),
+                                                        wait_when_empty=True)
+                if selected is not None:
+                    return selected, response
         return None, b""
 
     def do_CONNECT(self):
@@ -760,20 +815,25 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                     return
                 candidates = []
 
-                def attempt(host, path, timeout):
+                def dial(host, path, timeout):
                     with suppress(OSError, HTTPException):
-                        upstream = connections.enter_context(closing(self.connect_egress(host, target.port, path, timeout)))
-                        try:
-                            upstream.sock.sendall(hello)
-                        except OSError:
-                            upstream.close()
-                        else:
-                            candidates.append(upstream.sock)
-                            return upstream.sock
+                        return self.connect_egress(host, target.port, path, timeout)
 
-                attempt(target.hostname, "direct", 11)
+                def start(upstream):
+                    if upstream is None:
+                        return None
+                    connections.enter_context(closing(upstream))
+                    try:
+                        upstream.sock.sendall(hello)
+                    except OSError:
+                        upstream.close()
+                    else:
+                        candidates.append(upstream.sock)
+                        return upstream.sock
+
+                start(dial(target.hostname, "direct", 11))
                 if replayable:
-                    selected, response = self.select_tls_stream(target.hostname, hello, candidates, attempt)
+                    selected, response = self.select_tls_stream(target.hostname, hello, candidates, dial, start)
                 else:
                     selected, response = (candidates[0] if candidates else None), b""
                 if selected is None:

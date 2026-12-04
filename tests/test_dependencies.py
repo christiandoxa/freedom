@@ -128,14 +128,14 @@ class DependencyTests(unittest.TestCase):
                 def connect_egress(_handler, host, port, path, _timeout):
                     self.assertEqual((host, port), ("8.8.8.8", 443))
                     refused = path != wanted or (path == "relay" and not relay_started.is_set())
-                    if path == "relay":
-                        relay_started.set()
                     upstream, server = socket.socketpair()
 
                     def receive():
                         with server:
                             server.settimeout(5)
                             first = freedom.read_bytes(server, len(hello))
+                            if path == "relay":
+                                relay_started.set()
                             if refused:
                                 server.settimeout(0.05)
                                 later = b""
@@ -172,6 +172,46 @@ class DependencyTests(unittest.TestCase):
                         expected_paths.extend((path, hello, b"") for path in ("fragmented", "relay"))
                     expected_paths.append((wanted, hello, client_data))
                     self.assertCountEqual(observed, expected_paths)
+
+    def test_pending_backup_dial_does_not_delay_ready_direct_tls(self):
+        hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+        response = b"direct response"
+        for delayed_path in ("fragmented", "relay"):
+            with self.subTest(path=delayed_path):
+                backup_started = Event()
+                release_backup = Event()
+                direct, origin = socket.socketpair()
+                backup, backup_peer = socket.socketpair()
+
+                def connect_egress(_handler, _host, _port, path, _timeout):
+                    if path == "direct":
+                        return Mock(sock=direct, close=direct.close)
+                    if path != delayed_path:
+                        raise ConnectionRefusedError
+                    backup_started.set()
+                    if not release_backup.wait(timeout=8):
+                        raise TimeoutError
+                    return Mock(sock=backup, close=backup.close)
+
+                with direct, origin, backup, backup_peer, \
+                        patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                        freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret), \
+                        closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                    auth = b64encode(f"freedom:{secret}".encode()).decode()
+                    client.set_tunnel("8.8.8.8", 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+                    client.connect()
+                    client.sock.sendall(hello)
+                    origin.settimeout(5)
+                    try:
+                        self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
+                        self.assertTrue(backup_started.wait(timeout=6))
+                        origin.sendall(response)
+                        client.sock.settimeout(1)
+                        self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
+                    finally:
+                        release_backup.set()
+                    backup_peer.settimeout(3)
+                    self.assertEqual(backup_peer.recv(1), b"")
 
     def test_client_disconnect_stops_tls_failover(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
