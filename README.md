@@ -32,6 +32,8 @@ The default mode requests administrator privileges and runs in the foreground. P
 
 Freedom keeps private, shared, link-local, and local multicast destinations on the system route. It also preserves specific routes present when it starts, including routes installed by a VPN. Existing DNS settings remain in use. Restart Freedom after connecting a VPN that adds new routes. [sing-box TUN documentation](https://sing-box.sagernet.org/configuration/inbound/tun/)
 
+On Linux, Freedom uses per-connection routing rules to keep established TCP sockets on the system path as the tunnel starts. It drops each rule when its socket closes. Connections opened through the TUN can reconnect after Freedom stops.
+
 Run Freedom without options to choose the TLS route automatically. Use `--tls-mode records` or `--tls-mode packets` to force fragmentation, or `--tls-mode direct` to forward TLS intact. Proxy-only mode defaults to TLS record fragmentation. [sing-box TLS fragmentation](https://sing-box.sagernet.org/configuration/route/rule_action/#tls_fragment)
 
 ## Dependency setup

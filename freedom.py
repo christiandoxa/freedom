@@ -69,6 +69,9 @@ RQIgAQj003fHNaIWVth97ldbW7RFHIlPBMOpzlnIAXGRGqsCIQDM0Jup2mwcolhm
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
 LINUX_ROUTE_TABLE = 18443
+LINUX_ROUTE_RULE_PRIORITY = 18443
+LINUX_PRESERVE_PRIORITY = LINUX_ROUTE_RULE_PRIORITY - 1
+LINUX_PRESERVE_PROTOCOL = "242"
 LOCAL_NETWORKS = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
@@ -376,6 +379,92 @@ def existing_route_prefixes():
     return sorted(prefixes)
 
 
+def linux_tcp_connections(ss):
+    output = subprocess.check_output([ss, "-H", "-n", "-t", "-e", "state", "established"],
+                                     text=True, stderr=subprocess.DEVNULL, timeout=2)
+    connections = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        source, _, source_port = fields[2].rpartition(":")
+        destination, _, destination_port = fields[3].rpartition(":")
+        try:
+            local = ip_address(source.strip("[]").split("%", 1)[0])
+            remote = ip_address(destination.strip("[]").split("%", 1)[0])
+            ports = int(source_port), int(destination_port)
+        except ValueError:
+            continue
+        local = getattr(local, "ipv4_mapped", None) or local
+        remote = getattr(remote, "ipv4_mapped", None) or remote
+        cookie = next((field for field in fields[4:] if field.startswith("sk:")), None)
+        if local.version == remote.version and cookie is not None and all(0 < port <= 65535 for port in ports):
+            connections[local, ports[0], remote, ports[1]] = cookie
+    return connections
+
+
+@contextmanager
+def preserve_linux_tcp(inbound):
+    ip = shutil.which("ip", path=SYSTEM_PATH)
+    ss = shutil.which("ss", path=SYSTEM_PATH)
+    active = {}
+    next_check = monotonic() + 2
+
+    def change(family, action, flow, target):
+        local, source_port, remote, destination_port = flow
+        args = [ip, f"-{family}", "rule", action, "pref", str(LINUX_PRESERVE_PRIORITY),
+                "protocol", LINUX_PRESERVE_PROTOCOL, "from", str(local), "to", str(remote),
+                "ipproto", "tcp", "sport", str(source_port), "dport", str(destination_port), "goto", str(target)]
+        with suppress(OSError, subprocess.SubprocessError):
+            return subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2).returncode == 0
+        return False
+
+    def prune():
+        nonlocal next_check
+        if not active or monotonic() < next_check:
+            return
+        next_check = monotonic() + 2
+        with suppress(OSError, subprocess.SubprocessError):
+            connections = linux_tcp_connections(ss)
+            for flow, (cookie, target) in list(active.items()):
+                if connections.get(flow) != cookie and change(flow[0].version, "del", flow, target):
+                    del active[flow]
+
+    try:
+        if ip is not None and ss is not None:
+            networks = tuple(map(ip_network, inbound["route_address"]))
+            excluded = tuple(map(ip_network, inbound.get("route_exclude_address", ())))
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                connections = linux_tcp_connections(ss)
+                for family in {network.version for network in networks}:
+                    rules = json.loads(subprocess.check_output([ip, f"-{family}", "-N", "-j", "rule", "show"], timeout=2))
+                    priorities = [rule["priority"] for rule in rules if "priority" in rule]
+                    reserved = [rule for rule in rules if rule.get("priority") == LINUX_PRESERVE_PRIORITY]
+                    for rule in reserved:
+                        if (str(rule.get("protocol")) == LINUX_PRESERVE_PROTOCOL
+                                and rule.get("ipproto") in ("tcp", "ipproto-6", 6)
+                                and all(key in rule for key in ("src", "sport", "dst", "dport", "goto"))):
+                            flow = (ip_address(rule["src"]), rule["sport"], ip_address(rule["dst"]), rule["dport"])
+                            if change(family, "del", flow, rule["goto"]):
+                                priorities.remove(LINUX_PRESERVE_PRIORITY)
+                    if LINUX_PRESERVE_PRIORITY in priorities:
+                        continue
+                    # Resume the original policy chain after Freedom's rules for this TCP flow.
+                    target = min((priority for priority in priorities if priority > LINUX_PRESERVE_PRIORITY), default=None)
+                    if target is None:
+                        continue
+                    for flow, cookie in connections.items():
+                        remote = flow[2]
+                        if remote.version != family or not any(remote in network for network in networks):
+                            continue
+                        if not any(remote in network for network in excluded) and change(family, "add", flow, target):
+                            active[flow] = (cookie, target)
+        yield prune
+    finally:
+        for flow, (_, target) in active.items():
+            change(flow[0].version, "del", flow, target)
+
+
 def parse_relay_proxy(value):
     message = "Use an HTTPS proxy URL or socks5://127.0.0.1:PORT without credentials."
     try:
@@ -423,7 +512,8 @@ def sing_box_config(proxy_only, tls_mode="records", system_routes=(), *, relay=N
         }
         if sys.platform == "linux":
             # Keep Freedom's policy routes separate from sing-box's default table and rule range.
-            inbound.update(strict_route=True, iproute2_table_index=LINUX_ROUTE_TABLE, iproute2_rule_index=18443)
+            inbound.update(strict_route=True, iproute2_table_index=LINUX_ROUTE_TABLE,
+                           iproute2_rule_index=LINUX_ROUTE_RULE_PRIORITY)
     fragment = {"records": "tls_record_fragment", "packets": "tls_fragment"}.get(tls_mode)
     rules = []
     config = {
@@ -955,7 +1045,7 @@ def run_sing_box(executable, config, relay=None):
     previous = {signum: signal.signal(signum, request_stop) for signum in signals}
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if windows else {"start_new_session": True}
     try:
-        with TemporaryDirectory() as directory, ExitStack() as cleanup:
+        with TemporaryDirectory() as directory, ExitStack() as cleanup, ExitStack() as routes:
             path = Path(directory) / "config.json"
             relay_process = None
             if relay is not None and not stopping:
@@ -966,6 +1056,12 @@ def run_sing_box(executable, config, relay=None):
             if stopping:
                 return 130
             path.write_text(json.dumps(config), encoding="utf-8")
+            inbound = config["inbounds"][0]
+            prune = None
+            if sys.platform == "linux" and inbound["type"] == "tun":
+                prune = routes.enter_context(preserve_linux_tcp(inbound))
+            if stopping:
+                return 130
             print("Starting Freedom. Press Ctrl+C to stop.", flush=True)
             with subprocess.Popen([executable, "run", "-c", str(path)], **group) as backend:
                 try:
@@ -974,6 +1070,8 @@ def run_sing_box(executable, config, relay=None):
                             cleanup.close()
                             relay_process = None
                             print("The relay stopped. Continuing with direct routing.", file=sys.stderr, flush=True)
+                        if prune is not None:
+                            prune()
                         sleep(0.2)
                 finally:
                     stop_child(backend)

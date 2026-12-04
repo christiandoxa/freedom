@@ -211,6 +211,32 @@ class DependencyTests(unittest.TestCase):
         with patch.object(freedom.sys, "platform", "linux"), patch("freedom.subprocess.check_output", side_effect=routes):
             self.assertEqual(freedom.existing_route_prefixes(), ["2001:db8:a::/64", "203.0.113.0/24"])
 
+    def test_linux_preserves_only_established_tcp_flows_and_drops_reused_tuples(self):
+        snapshot = ("0 0 192.0.2.2:49821 198.51.100.9:443 uid:1000 ino:1 sk:11\n"
+                    "0 0 192.0.2.2:49822 10.0.0.9:443 uid:1000 ino:2 sk:12\n")
+        rules = (b'[{"priority":0,"table":"local"},{"priority":18442,"src":"192.0.2.2",'
+                 b'"dst":"198.51.100.9","ipproto":"ipproto-6","sport":49820,"dport":443,'
+                 b'"goto":32765,"protocol":"242"},{"priority":32765,"table":91},'
+                 b'{"priority":32766,"table":"main"}]')
+        inbound = {"route_address": ["0.0.0.0/0"], "route_exclude_address": ["10.0.0.0/8"]}
+        with patch("freedom.shutil.which", side_effect=lambda name, **_: name), patch(
+            "freedom.subprocess.check_output", side_effect=[snapshot, rules, snapshot.replace("sk:11", "sk:22")]
+        ), patch("freedom.subprocess.run", return_value=Mock(returncode=0)) as run, patch(
+            "freedom.monotonic", side_effect=[0, 3, 3]
+        ):
+            with freedom.preserve_linux_tcp(inbound) as prune:
+                self.assertEqual(run.call_count, 2)
+                prune()
+        commands = [item.args[0] for item in run.call_args_list]
+        rule_args = ["pref", "18442", "protocol", "242", "from", "192.0.2.2", "to", "198.51.100.9",
+                     "ipproto", "tcp", "sport", "49821", "dport", "443", "goto", "32765"]
+        stale_args = ["49820" if arg == "49821" else arg for arg in rule_args]
+        self.assertEqual(commands, [
+            ["ip", "-4", "rule", "del", *stale_args],
+            ["ip", "-4", "rule", "add", *rule_args],
+            ["ip", "-4", "rule", "del", *rule_args],
+        ])
+
     def test_macos_route_prefixes_normalize_abbreviations_and_scoped_addresses(self):
         routes = ("Destination Gateway Flags Netif\ndefault 192.0.2.1 UG en0\n192.0.2 link#1 U en0\n"
                   "203.0.113/24 link#1 U en0\nfe80::%en0/64 link#1 U en0\n")
