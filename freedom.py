@@ -520,7 +520,11 @@ def sing_box_config(proxy_only, tls_mode="records", system_routes=(), *, relay=N
         "log": {"level": "warn"},
         "dns": {"servers": [{"type": "local", "tag": "system"}]},
         "inbounds": [inbound],
-        "outbounds": [{"type": "direct", "tag": "direct", "connect_timeout": "10s"}],
+        "outbounds": [{
+            "type": "direct", "tag": "direct", "connect_timeout": "10s",
+            # Detect dead idle connections before applications try to reuse them.
+            "tcp_keep_alive": "30s", "tcp_keep_alive_interval": "5s",
+        }],
         "route": {
             "auto_detect_interface": not proxy_only,
             "default_domain_resolver": "system",
