@@ -105,6 +105,9 @@ def main():
             tls_port = stack.enter_context(serve_origin(server_tls))
             udp_port = stack.enter_context(serve_udp())
             relay_port = stack.enter_context(serve_origin(server_tls, RELAY_BODY))
+            stalled_tls = stack.enter_context(socket.socket())
+            stalled_tls.bind(("127.0.0.1", 0))
+            stalled_tls.listen(8)
             relay = APP["Relay"]({
                 "outbounds": [{"type": "direct", "tag": "direct"}],
                 "route": {"auto_detect_interface": False, "rules": [
@@ -126,7 +129,7 @@ def main():
                        ("udp", UDP_PORT, udp_port), ("udp", WEB_PORT, udp_port)]
             config["route"]["rules"][:0] = [
                 {"inbound": "adaptive-egress", "auth_user": ["direct", "fragmented"], "port": WEB_PORT,
-                 "action": "reject", "no_drop": True},
+                 "action": "route-options", "override_address": "127.0.0.1", "override_port": stalled_tls.getsockname()[1]},
                 {"inbound": "adaptive-egress", "port": TLS_PORT, "action": "route-options",
                  "override_address": "127.0.0.1", "override_port": tls_port},
             ]

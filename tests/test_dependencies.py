@@ -8,7 +8,7 @@ from pathlib import Path
 import socket
 from ssl import MemoryBIO, PROTOCOL_TLS_CLIENT, SSLContext, SSLWantReadError, SSLCertVerificationError
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
@@ -118,18 +118,18 @@ class DependencyTests(unittest.TestCase):
         client_data = b"later client data"
         server_response = b"server response"
         routes = ("direct", "fragmented", "relay")
-        for wanted in routes:
-            with self.subTest(wanted=wanted):
+        scenarios = [(path, False) for path in routes] + [("direct", True)]
+        for wanted, wait_for_relay in scenarios:
+            with self.subTest(wanted=wanted, wait_for_relay=wait_for_relay):
                 observed = []
                 workers = []
-                relay_started = False
+                relay_started = Event()
 
                 def connect_egress(_handler, host, port, path, _timeout):
-                    nonlocal relay_started
                     self.assertEqual((host, port), ("8.8.8.8", 443))
-                    refused = path != wanted or (path == "relay" and not relay_started)
+                    refused = path != wanted or (path == "relay" and not relay_started.is_set())
                     if path == "relay":
-                        relay_started = True
+                        relay_started.set()
                     upstream, server = socket.socketpair()
 
                     def receive():
@@ -142,6 +142,8 @@ class DependencyTests(unittest.TestCase):
                                 with suppress(TimeoutError):
                                     later = server.recv(len(client_data))
                             else:
+                                if wait_for_relay:
+                                    self.assertTrue(relay_started.wait(timeout=5))
                                 server.sendall(server_response)
                                 later = freedom.read_bytes(server, len(client_data))
                                 server.sendall(later)
@@ -166,8 +168,26 @@ class DependencyTests(unittest.TestCase):
                     expected_paths = [(path, hello, b"") for path in routes[:routes.index(wanted)]]
                     if wanted == "relay":
                         expected_paths.append((wanted, hello, b""))
+                    if wait_for_relay:
+                        expected_paths.extend((path, hello, b"") for path in ("fragmented", "relay"))
                     expected_paths.append((wanted, hello, client_data))
-                    self.assertEqual(observed, expected_paths)
+                    self.assertCountEqual(observed, expected_paths)
+
+    def test_client_disconnect_stops_tls_failover(self):
+        hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+        upstream, origin = socket.socketpair()
+        with upstream, origin, patch.object(freedom.TLSFallbackHandler, "connect_egress") as dial, \
+                freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret):
+            dial.return_value = Mock(sock=upstream, close=upstream.close)
+            origin.settimeout(5)
+            with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                auth = b64encode(f"freedom:{secret}".encode()).decode()
+                client.set_tunnel("8.8.8.8", 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+                client.connect()
+                client.sock.sendall(hello)
+                self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
+            self.assertEqual(origin.recv(1), b"")
+            dial.assert_called_once()
 
     @patch("freedom.socket.socket")
     def test_tun_uses_ipv6_only_when_the_system_has_an_outbound_route(self, socket):

@@ -498,17 +498,24 @@ def read_tls_start(stream):
     return header + payload, replayable
 
 
-def first_response(streams, timeout):
+def first_response(streams, client, timeout, *, wait_when_empty=False):
     deadline = monotonic() + timeout
     with DefaultSelector() as selector:
+        selector.register(client, EVENT_READ)
         for stream in streams:
             selector.register(stream, EVENT_READ)
-        while streams:
+        while (streams or wait_when_empty) and selector.get_map():
             ready = selector.select(max(0, deadline - monotonic()))
             if not ready:
                 break
             for key, _ in ready:
                 stream = key.fileobj
+                if stream is client:
+                    if not client.recv(1, socket.MSG_PEEK):
+                        raise ConnectionAbortedError("Client closed during the TLS handshake.")
+                    # Leave early data queued for the selected connection.
+                    selector.unregister(client)
+                    continue
                 try:
                     data = stream.recv(16384)
                 except OSError:
@@ -518,6 +525,8 @@ def first_response(streams, timeout):
                 selector.unregister(stream)
                 stream.close()
                 streams.remove(stream)
+    if wait_when_empty:
+        sleep(max(0, deadline - monotonic()))
     return None, b""
 
 
@@ -595,6 +604,45 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             raise
         return connection
 
+    def select_tls_stream(self, host, hello, candidates, attempt):
+        grace = 1.5
+        same_route_timeout = 8
+        selected, response = first_response(candidates, self.connection, grace)
+        if selected is not None:
+            return selected, response
+
+        attempt(host, "fragmented", 3)
+        relay = self.server.relay
+        if relay is None or not relay.available:
+            return first_response(candidates, self.connection, same_route_timeout)
+        selected, response = first_response(candidates, self.connection, grace)
+        if selected is not None:
+            return selected, response
+
+        address = relay_destination(host, hello, relay.ipv4_only, self.server.excluded_routes)
+        if address is None:
+            return first_response(candidates, self.connection, same_route_timeout - grace)
+        selected, response = first_response(candidates, self.connection, 0)
+        if selected is not None:
+            return selected, response
+
+        # Keep both original-route attempts eligible while the relay connects.
+        relay_stream = None
+        deadline = monotonic() + 15
+        for interval in (1, 2, 4, 7, 1):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            if not relay.available:
+                return first_response(candidates, self.connection, remaining)
+            if relay_stream not in candidates:
+                relay_stream = attempt(address, "relay", remaining)
+            selected, response = first_response(candidates, self.connection, min(interval, max(0, deadline - monotonic())),
+                                                wait_when_empty=True)
+            if selected is not None:
+                return selected, response
+        return None, b""
+
     def do_CONNECT(self):
         self.close_connection = True
         authorization = self.headers.get("Proxy-Authorization", "").encode("latin-1")
@@ -627,32 +675,11 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                             upstream.close()
                         else:
                             candidates.append(upstream.sock)
+                            return upstream.sock
 
                 attempt(target.hostname, "direct", 11)
                 if replayable:
-                    selected, response = first_response(candidates, 1.5)
-                    if selected is None:
-                        attempt(target.hostname, "fragmented", 3)
-                        selected, response = first_response(candidates, 8)
-                    relay = self.server.relay
-                    if selected is None and relay is not None and relay.available:
-                        address = relay_destination(target.hostname, hello, relay.ipv4_only, self.server.excluded_routes)
-                        if address is not None:
-                            for candidate in candidates:
-                                candidate.close()
-                            candidates.clear()
-                            # The relay listener can open before the VPN tunnel is ready.
-                            deadline = monotonic() + 15
-                            for delay in (0, 1, 2, 4, 7):
-                                if delay:
-                                    sleep(min(delay, max(0, deadline - monotonic())))
-                                remaining = deadline - monotonic()
-                                if remaining <= 0 or not relay.available:
-                                    break
-                                attempt(address, "relay", remaining)
-                                selected, response = first_response(candidates, max(0, deadline - monotonic()))
-                                if selected is not None:
-                                    break
+                    selected, response = self.select_tls_stream(target.hostname, hello, candidates, attempt)
                 else:
                     selected, response = (candidates[0] if candidates else None), b""
                 if selected is None:
