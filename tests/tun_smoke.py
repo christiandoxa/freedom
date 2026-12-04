@@ -13,6 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
+from unittest.mock import patch
 
 from proxy_smoke import BODY, SCRIPT, serve_origin, tls_contexts
 
@@ -25,7 +26,6 @@ HTTP_PORT = 8080
 TLS_PORT = 8443
 UDP_PORT = 53535
 WEB_PORT = 443
-WEB_HOST = "open.spotify.com"
 RELAY_BODY = b"response through the relay\n"
 WINDOWS = sys.platform == "win32"
 APP = runpy.run_path(str(SCRIPT))
@@ -101,33 +101,34 @@ def main():
     with TemporaryDirectory() as directory:
         server_tls, client_tls = tls_contexts(directory)
         with ExitStack() as stack:
-            adaptive = stack.enter_context(APP["adaptive_tls_listener"]())
             http_port = stack.enter_context(serve_origin())
             tls_port = stack.enter_context(serve_origin(server_tls))
             udp_port = stack.enter_context(serve_udp())
             relay_port = stack.enter_context(serve_origin(server_tls, RELAY_BODY))
-            relay = APP["SpotifyRelay"]({
-                "outbounds": [{"type": "direct", "tag": "direct"}], "ipv4_only": True,
+            relay = APP["Relay"]({
+                "outbounds": [{"type": "direct", "tag": "direct"}],
                 "route": {"auto_detect_interface": False, "rules": [
-                    {"ip_version": 6, "action": "reject", "no_drop": True},
-                    {"port": [WEB_PORT, TLS_PORT], "action": "route-options",
+                    {"port": WEB_PORT, "action": "route-options",
                      "override_address": "127.0.0.1", "override_port": relay_port},
                 ]},
             })
+            # Allow the isolated test destinations to exercise the public relay path.
+            stack.enter_context(patch.dict(APP["relay_destination"].__globals__,
+                                           relay_address=lambda host, _: ip_address(host) if host in TEST_IPS else None))
+            adaptive = stack.enter_context(APP["adaptive_tls_listener"](relay))
             config = APP["sing_box_config"](False, tls_mode="auto", system_routes=[BYPASS_ROUTES[-1]],
-                                          spotify_relay=relay, adaptive_tls=adaptive)
+                                          relay=relay, adaptive_tls=adaptive)
 
             # Limit the routed destinations to test networks on the hosted runner.
             config["inbounds"][0]["route_address"] = TEST_ROUTES + BYPASS_ROUTES
             config["route"]["auto_detect_interface"] = False
-            desktop_rule = next(rule for rule in config["route"]["rules"] if "process_name" in rule and "outbound" in rule)
-            desktop_rule.update(process_name=[Path(sys.executable).resolve().name, "Python"], port=TLS_PORT)
             origins = [("tcp", HTTP_PORT, http_port), ("tcp", TLS_PORT, tls_port),
-                       ("tcp", WEB_PORT, tls_port), ("udp", UDP_PORT, udp_port), ("udp", WEB_PORT, udp_port)]
+                       ("udp", UDP_PORT, udp_port), ("udp", WEB_PORT, udp_port)]
             config["route"]["rules"][:0] = [
-                {"inbound": "adaptive-egress", "port": external, "action": "route-options",
-                 "override_address": "127.0.0.1", "override_port": origin}
-                for network, external, origin in origins if network == "tcp"
+                {"inbound": "adaptive-egress", "auth_user": ["direct", "fragmented"], "port": WEB_PORT,
+                 "action": "reject", "no_drop": True},
+                {"inbound": "adaptive-egress", "port": TLS_PORT, "action": "route-options",
+                 "override_address": "127.0.0.1", "override_port": tls_port},
             ]
             for network, external, origin in origins:
                 config["route"]["rules"].append({
@@ -141,8 +142,7 @@ def main():
                 subprocess.run([executable, "check", "-c", str(candidate)], check=True, timeout=10)
             baseline = route_devices()
             bypass_before = [route_device(ip, prefix) for ip, prefix in zip(BYPASS_IPS, BYPASS_ROUTES)]
-            relay.process = subprocess.Popen([executable, "run", "-c", str(relay_path)], **group)
-            stack.callback(relay.close)
+            stack.enter_context(relay.run(executable, directory, group))
             command = [sys.executable, str(Path(__file__).resolve()), executable, str(path)]
             process = subprocess.Popen(command, **group)
             try:
@@ -153,19 +153,15 @@ def main():
                     verify_http(address, HTTP_PORT)
                     verify_http(address, TLS_PORT, client_tls)
                     verify_udp(address, UDP_PORT)
-                verify_http(TEST_IPS[0], WEB_PORT, client_tls, WEB_HOST)
-                assert relay.set_mode("SpotifyRelay"), "Freedom could not select the relay."
                 for address in TEST_IPS:
-                    verify_http(address, WEB_PORT, client_tls, WEB_HOST, RELAY_BODY)
-                    verify_http(address, WEB_PORT, client_tls)
+                    verify_http(address, WEB_PORT, client_tls, expected=RELAY_BODY)
                     verify_udp(address, WEB_PORT)
-                verify_http(TEST_IPS[0], TLS_PORT, client_tls, expected=RELAY_BODY)
             finally:
                 if process.poll() is None:
                     process.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
                 assert process.wait(timeout=20) == 0, "The tunnel backend failed during shutdown."
             assert route_devices() == baseline, "Freedom left a test route behind."
-    print("IPv4 and IPv6 forwarding, Spotify relay routing, system route bypass, and route restoration passed.")
+    print("IPv4 and IPv6 forwarding, TLS relay fallback, system route bypass, and route restoration passed.")
 
 
 if __name__ == "__main__":

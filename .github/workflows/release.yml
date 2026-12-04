@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      relay_check_urls:
+        description: Public HTTPS URLs for the live relay test (space separated)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -88,15 +93,12 @@ jobs:
             macOS) sudo -n /usr/bin/env "FREEDOM_TEST_BACKEND=$FREEDOM_TEST_BACKEND" "$(command -v python)" tests/tun_smoke.py ;;
             Windows) python tests/tun_smoke.py ;;
           esac
-      - name: Test the built-in relay with a fresh profile
-        if: github.event_name == 'workflow_dispatch' && matrix.arch == 'x64' && runner.os != 'macOS'
-        run: python tests/relay_live.py
-      - name: Test macOS system routing and Spotify in headless Chrome
-        if: github.event_name == 'workflow_dispatch' && runner.os == 'macOS'
+      - name: Test the generated relay against public HTTPS origins
+        if: github.event_name == 'workflow_dispatch' && inputs.relay_check_urls != ''
         timeout-minutes: 8
-        run: |
-          python -m pip install playwright==1.65.3
-          python tests/macos_live.py
+        env:
+          FREEDOM_RELAY_CHECK_URLS: ${{ inputs.relay_check_urls }}
+        run: python tests/relay_live.py
       - name: Package the standalone folder
         shell: bash
         env:
@@ -149,4 +151,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "Freedom $GITHUB_REF_NAME" \
-            --notes 'Extract the entire folder. Run `./freedom` on Linux or macOS, or `.\freedom.exe` on Windows. Python and the Tor relay dependency are included. Freedom can generate a Spotify relay profile automatically and offers to install other missing networking tools. Use `SHA256SUMS` to verify the archive.'
+            --notes 'Extract the entire folder. Run `./freedom` on Linux or macOS, or `.\freedom.exe` on Windows. Python and the Tor relay dependency are included. Automatic TLS fallback uses the result of each connection. Use `SHA256SUMS` to verify the archive.'

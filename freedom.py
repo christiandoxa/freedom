@@ -9,7 +9,7 @@ import hashlib
 from hmac import compare_digest
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
 import json
 import os
 from pathlib import Path
@@ -20,7 +20,8 @@ import shlex
 import shutil
 import signal
 import socket
-from ssl import PROTOCOL_TLS_CLIENT, SSLContext, SSLCertVerificationError
+from ssl import (ALERT_DESCRIPTION_UNRECOGNIZED_NAME, MemoryBIO, PROTOCOL_TLS_CLIENT, PROTOCOL_TLS_SERVER,
+                 SSLContext, SSLCertVerificationError, SSLError)
 from stat import S_ISLNK
 import subprocess
 import sys
@@ -68,20 +69,6 @@ RQIgAQj003fHNaIWVth97ldbW7RFHIlPBMOpzlnIAXGRGqsCIQDM0Jup2mwcolhm
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
 LINUX_ROUTE_TABLE = 18443
-SPOTIFY_PROBES = (
-    ("apresolve.spotify.com", "/?type=accesspoint&type=dealer&type=spclient", range(200, 201)),
-    ("spclient.wg.spotify.com", "/", range(200, 500)),
-)
-SPOTIFY_WEB_PROBES = (
-    ("open.spotify.com", "/", range(200, 400)),
-    ("open.spotifycdn.com", "/", range(200, 500)),
-)
-SPOTIFY_DOMAINS = ["spotify.com", "scdn.co", "spotifycdn.com"]
-SPOTIFY_WEB_HOSTS = (
-    "open.spotify.com", "www.spotify.com", "open.spotifycdn.com", "encore.scdn.co", "i.scdn.co",
-    "apresolve.spotify.com", "clienttoken.spotify.com", "api.spotify.com",
-    "api-partner.spotify.com", "spclient.wg.spotify.com", "dealer.spotify.com",
-)
 LOCAL_NETWORKS = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
@@ -283,7 +270,7 @@ def ensure_tor():
 
     bundled = Path(sys.executable).with_name(name) if getattr(sys, "frozen", False) else None
     if not (bundled and bundled.is_file()):
-        confirm_install([f"Tor Expert Bundle {TOR_VERSION} for the built-in Spotify relay"])
+        confirm_install([f"Tor Expert Bundle {TOR_VERSION} for the built-in relay"])
     directory.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=directory) as scratch:
         archive = Path(scratch) / name
@@ -368,8 +355,9 @@ def existing_route_prefixes():
         else:
             destinations = [prefix for version in (4, 6) for prefix, _ in windows_route_entries(version)]
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-        print("Could not read existing routes. Private networks still use system routing.", file=sys.stderr, flush=True)
-        return []
+        print("Could not read existing routes. Using direct TLS and keeping private networks on the system route.",
+              file=sys.stderr, flush=True)
+        return None
 
     prefixes = set()
     for destination in destinations:
@@ -388,7 +376,7 @@ def existing_route_prefixes():
     return sorted(prefixes)
 
 
-def parse_spotify_proxy(value):
+def parse_relay_proxy(value):
     message = "Use an HTTPS proxy URL or socks5://127.0.0.1:PORT without credentials."
     try:
         endpoint = urlsplit(value)
@@ -407,13 +395,13 @@ def has_ipv6_route():
     try:
         with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
             # A UDP connect checks the kernel route without sending a packet.
-            probe.connect(("2606:4700:4700::1111", 443))
+            probe.connect(("2001:db8::1", 443))
     except OSError:
         return False
     return True
 
 
-def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_routes=(), *, spotify_relay=None, ipv6=True,
+def sing_box_config(proxy_only, tls_mode="records", system_routes=(), *, relay=None, ipv6=True,
                     adaptive_tls=None):
     if proxy_only:
         inbound = {"type": "http", "listen": "127.0.0.1", "listen_port": PORT}
@@ -450,52 +438,28 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
             "final": "direct",
         },
     }
-    if spotify_relay is not None:
-        spotify_proxy = spotify_relay.proxy
-    if spotify_proxy:
-        host = spotify_proxy.hostname
-        outbound = {"tag": "spotify-proxy", "server": host, "server_port": spotify_proxy.port or 443}
-        if spotify_proxy.scheme == "socks5":
-            outbound.update(type="socks", version="5", network="tcp")
-        else:
-            outbound.update(type="http", tls={"enabled": True, "server_name": host})
-        if host == "127.0.0.1":
-            outbound["inet4_bind_address"] = host
-        config["outbounds"].append(outbound)
-        rules.extend([
-            {"network": "tcp", "process_name": ["spotify", "Spotify", "Spotify.exe"],
-             "action": "route", "outbound": "spotify-proxy"},
-            {"network": ["tcp", "udp"], "port": [80, 443], "action": "sniff", "sniffer": ["http", "tls", "quic"]},
-            # The relay carries TCP. Let Spotify clients retry QUIC over HTTPS.
-            {"network": "udp", "port": 443, "domain_suffix": SPOTIFY_DOMAINS, "action": "reject", "no_drop": True},
-        ])
-        if spotify_relay is not None and spotify_relay.ipv4_only:
-            # Let the built-in relay resolve an address on its own network.
-            family = {} if spotify_relay.built_in else {"ip_version": 6}
-            for host in SPOTIFY_WEB_HOSTS:
-                rules.append({"network": "tcp", **family, "domain": host, "action": "route",
-                              "override_address": host, "outbound": "spotify-proxy"})
-            # Spotify's global API frontend can serve requests from its regional API hostnames.
-            rules.append({"network": "tcp", "ip_version": 6, "domain_regex": r"^[a-z0-9]+-spclient\.spotify\.com$",
-                          "action": "route", "override_address": "spclient.wg.spotify.com", "outbound": "spotify-proxy"})
-        rules.append({"network": "tcp", "domain_suffix": SPOTIFY_DOMAINS, "action": "route", "outbound": "spotify-proxy"})
-        if spotify_relay is not None:
-            spotify_relay.configure(config)
     if adaptive_tls is not None:
         listener, egress, secret = adaptive_tls
+        paths = ["direct", "fragmented"]
+        if relay is not None:
+            paths.append("relay")
+            config["outbounds"].append(relay.outbound)
+            rules.append({"inbound": "adaptive-egress", "auth_user": "relay", "action": "route", "outbound": "relay"})
         config["inbounds"].append({
             "type": "http", "tag": "adaptive-egress", "listen": "127.0.0.1", "listen_port": egress,
-            "users": [{"username": path, "password": secret} for path in ("direct", "fragmented")],
+            "users": [{"username": path, "password": secret} for path in paths],
         })
         config["outbounds"].append({
             "type": "http", "tag": "adaptive-tls", "server": "127.0.0.1", "server_port": listener,
             "inet4_bind_address": "127.0.0.1", "username": "freedom", "password": secret,
         })
-        rules[:0] = [
+        rules.extend([
             {"inbound": "adaptive-egress", "auth_user": "fragmented", "action": "route", "outbound": "direct",
              "tls_record_fragment": True},
             {"inbound": "adaptive-egress", "action": "route", "outbound": "direct"},
-        ]
+        ])
+        if relay is not None and relay.bootstrap_bypass:
+            rules.append({"network": "tcp", "process_path": relay.bootstrap_bypass, "action": "route", "outbound": "direct"})
         rules.extend([
             {"network": "tcp", "action": "sniff", "sniffer": ["tls"], "timeout": "120ms"},
             {"network": "tcp", "protocol": "tls", "action": "route", "outbound": "adaptive-tls"},
@@ -570,6 +534,48 @@ def forward_stream(source, destination):
             destination.shutdown(socket.SHUT_WR)
 
 
+def relay_address(host, excluded_routes):
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return None
+    address = getattr(address, "ipv4_mapped", None) or address
+    if address.is_global and not address.is_multicast and not any(address in prefix for prefix in excluded_routes):
+        return address
+
+
+def client_hello_name(hello):
+    hostname = None
+
+    def read_name(_stream, server_name, _context):
+        nonlocal hostname
+        hostname = server_name
+        return ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+
+    context = SSLContext(PROTOCOL_TLS_SERVER)
+    context.sni_callback = read_name
+    incoming = MemoryBIO()
+    incoming.write(hello)
+    stream = context.wrap_bio(incoming, MemoryBIO(), server_side=True)
+    with suppress(SSLError):
+        stream.do_handshake()
+    return hostname
+
+
+def relay_destination(host, hello, ipv4_only, excluded_routes):
+    address = relay_address(host, excluded_routes)
+    if address is None:
+        return None
+    if not ipv4_only or address.version == 4:
+        return str(address)
+    name = client_hello_name(hello)
+    if name and "." in name:
+        with suppress(OSError, UnicodeError):
+            for _, _, _, _, (candidate, _) in socket.getaddrinfo(name, 0, socket.AF_INET, socket.SOCK_STREAM):
+                if relay_address(candidate, excluded_routes) is not None:
+                    return candidate
+
+
 class TLSFallbackHandler(BaseHTTPRequestHandler):
     rbufsize = 0
     timeout = 12
@@ -577,11 +583,12 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def connect_egress(self, target, user, timeout):
+    def connect_egress(self, host, port, user, timeout):
         connection = HTTPConnection("127.0.0.1", self.server.egress_port, timeout=timeout)
         token = b64encode(f"{user}:{self.server.secret}".encode("ascii")).decode("ascii")
         try:
-            connection.set_tunnel(target.hostname, target.port, headers={"Proxy-Authorization": f"Basic {token}"})
+            authority = f"[{host}]" if ":" in host else host
+            connection.set_tunnel(authority, port, headers={"Proxy-Authorization": f"Basic {token}"})
             connection.connect()
         except (OSError, HTTPException):
             connection.close()
@@ -602,34 +609,40 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
 
-        with ExitStack() as connections:
-            try:
-                direct = connections.enter_context(closing(self.connect_egress(target, "direct", 11))).sock
-            except (OSError, HTTPException):
-                self.send_error(502)
-                return
-            self.send_response_only(200, "Connection established")
-            self.end_headers()
-            try:
+        try:
+            with ExitStack() as connections:
+                self.send_response_only(200, "Connection established")
+                self.end_headers()
                 hello, replayable = read_tls_start(self.connection)
+                if not hello:
+                    return
                 candidates = []
-                try:
-                    direct.sendall(hello)
-                    candidates.append(direct)
-                except OSError:
-                    direct.close()
-                selected, response = direct, b""
+
+                def attempt(host, path, timeout):
+                    with suppress(OSError, HTTPException):
+                        upstream = connections.enter_context(closing(self.connect_egress(host, target.port, path, timeout)))
+                        try:
+                            upstream.sock.sendall(hello)
+                        except OSError:
+                            upstream.close()
+                        else:
+                            candidates.append(upstream.sock)
+
+                attempt(target.hostname, "direct", 11)
                 if replayable:
                     selected, response = first_response(candidates, 1.5)
                     if selected is None:
-                        with suppress(OSError, HTTPException):
-                            fragmented = connections.enter_context(closing(self.connect_egress(target, "fragmented", 3))).sock
-                            fragmented.sendall(hello)
-                            candidates.append(fragmented)
+                        attempt(target.hostname, "fragmented", 3)
                         selected, response = first_response(candidates, 8)
-                    if selected is None:
-                        return
-                elif not candidates:
+                    if selected is None and self.server.relay is not None:
+                        address = relay_destination(target.hostname, hello, self.server.relay.ipv4_only,
+                                                    self.server.excluded_routes)
+                        if address is not None:
+                            attempt(address, "relay", 12)
+                            selected, response = first_response(candidates, 12)
+                else:
+                    selected, response = (candidates[0] if candidates else None), b""
+                if selected is None:
                     return
                 for candidate in candidates:
                     if candidate is not selected:
@@ -641,16 +654,18 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 download.start()
                 forward_stream(self.connection, selected)
                 download.join()
-            except OSError:
-                return
+        except OSError:
+            return
 
 
 @contextmanager
-def adaptive_tls_listener():
+def adaptive_tls_listener(relay=None, system_routes=()):
     with ThreadingHTTPServer(("127.0.0.1", 0), TLSFallbackHandler) as server:
         server.egress_port = loopback_port()
         server.secret = token_hex(24)
         server.authorization = b"Basic " + b64encode(f"freedom:{server.secret}".encode("ascii"))
+        server.relay = relay
+        server.excluded_routes = tuple(map(ip_network, (*LOCAL_NETWORKS, *system_routes)))
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         thread.start()
         try:
@@ -660,10 +675,10 @@ def adaptive_tls_listener():
             thread.join()
 
 
-def read_spotify_relay(profile=None):
+def read_relay_profile(profile=None):
     if profile is None:
         directory = Path(os.environ["ProgramFiles"]) / "Freedom" if sys.platform == "win32" else Path("/etc/freedom")
-        path = directory / "spotify-relay.json"
+        path = directory / "relay.json"
     else:
         path = profile
     try:
@@ -671,19 +686,19 @@ def read_spotify_relay(profile=None):
     except FileNotFoundError:
         if profile is None:
             return None
-        raise RuntimeError("Spotify relay profile was not found.") from None
+        raise RuntimeError("Relay profile was not found.") from None
     if profile is None and sys.platform != "win32":
         for item in (path, *path.parents):
             info = item.stat()
             if info.st_uid != 0 or info.st_mode & 0o022:
-                raise RuntimeError("The default Spotify relay profile and its directories must be writable only by root.")
+                raise RuntimeError("The default relay profile and its directories must be writable only by root.")
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        raise RuntimeError("Could not read the Spotify relay JSON profile.") from None
+        raise RuntimeError("Could not read the relay JSON profile.") from None
     if (not isinstance(config, dict) or not isinstance(config.get("route", {}), dict)
             or not (config.get("outbounds") or config.get("endpoints"))):
-        raise RuntimeError("The Spotify relay profile needs a sing-box outbound or endpoint.")
+        raise RuntimeError("The relay profile needs a sing-box outbound or endpoint.")
     if "bootstrap" in config:
         command = config["bootstrap"]
         if (not isinstance(command, list) or not command
@@ -695,7 +710,7 @@ def read_spotify_relay(profile=None):
     if not isinstance(paths, list) or not all(isinstance(path, str) and Path(path).is_absolute() for path in paths):
         raise RuntimeError("Relay bootstrap bypass entries must be absolute executable paths.")
     if not isinstance(config.get("ipv4_only", False), bool):
-        raise RuntimeError("Spotify relay ipv4_only must be true or false.")
+        raise RuntimeError("Relay ipv4_only must be true or false.")
     return config
 
 
@@ -789,7 +804,7 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group):
             while process.poll() is None and monotonic() < deadline:
                 if "Bootstrapped 100%" in log.read_text(encoding="utf-8", errors="replace"):
                     ready = True
-                    return command, process
+                    return process
                 sleep(0.4)
         finally:
             if not ready:
@@ -798,8 +813,8 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group):
 
 
 @contextmanager
-def built_in_spotify_relay(backend):
-    print("Preparing the built-in Spotify relay through Riseup.", flush=True)
+def built_in_relay(backend):
+    print("Preparing the built-in relay through Riseup.", flush=True)
     tor = ensure_tor()
     transports = tor.parent / "pluggable_transports"
     lyrebird = transports / ("lyrebird.exe" if sys.platform == "win32" else "lyrebird")
@@ -807,10 +822,10 @@ def built_in_spotify_relay(backend):
     if not configuration["bridges"] or not lyrebird.is_file():
         raise RuntimeError("The verified Tor bundle is missing its default transport configuration.")
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
-    with TemporaryDirectory(prefix="freedom-spotify-") as scratch, ExitStack() as processes:
+    with TemporaryDirectory(prefix="freedom-relay-") as scratch, ExitStack() as processes:
         directory = Path(scratch)
         socks_port = loopback_port()
-        command, bootstrap = bootstrap_tor(tor, lyrebird, configuration["bridges"], directory, socks_port, group)
+        bootstrap = bootstrap_tor(tor, lyrebird, configuration["bridges"], directory, socks_port, group)
         processes.callback(stop_child, bootstrap, 8)
 
         port = loopback_port()
@@ -841,188 +856,50 @@ def built_in_spotify_relay(backend):
             stop_child(proxy, timeout=8)
 
         profile = riseup_profile(directory, gateways, credentials, socks_port)
-        profile.update(bootstrap=command, bootstrap_bypass=[str(tor), str(lyrebird)])
-        relay = SpotifyRelay(profile, built_in=True)
-        relay.bootstrap = bootstrap
-        relay.bootstrap_directory = tor.parent
-        relay.bootstrap_environment = tor_environment(tor)
-        yield relay
+        profile["bootstrap_bypass"] = [str(tor), str(lyrebird)]
+        yield Relay(profile)
 
 
-class SpotifyRelay:
-    def __init__(self, config, *, built_in=False):
-        with socket.socket() as control, socket.socket() as probe, socket.socket() as relay:
-            for listener in (control, probe, relay):
-                listener.bind(("127.0.0.1", 0))
-            self.control_port, self.probe_port, self.relay_port = (
-                listener.getsockname()[1] for listener in (control, probe, relay)
-            )
-        self.secret = token_hex(24)
-        self.proxy = parse_spotify_proxy(f"socks5://127.0.0.1:{self.relay_port}")
-        self.config = config
-        self.bootstrap_command = self.config.pop("bootstrap", None)
+class Relay:
+    def __init__(self, profile):
+        self.config = dict(profile)
+        self.bootstrap = self.config.pop("bootstrap", None)
         self.bootstrap_bypass = self.config.pop("bootstrap_bypass", [])
         self.ipv4_only = self.config.pop("ipv4_only", False)
+        port = loopback_port()
+        secret = token_hex(24)
         self.config["inbounds"] = [{
-            "type": "socks", "tag": "spotify-relay", "listen": "127.0.0.1", "listen_port": self.relay_port,
-            "users": [{"username": "freedom", "password": self.secret}],
+            "type": "socks", "listen": "127.0.0.1", "listen_port": port,
+            "users": [{"username": "freedom", "password": secret}],
         }]
-        self.config.setdefault("route", {}).setdefault("auto_detect_interface", True)
-        self.bootstrap = None
-        self.bootstrap_directory = None
-        self.bootstrap_environment = None
-        self.built_in = built_in
-        self.process = None
-        self.next_probe = monotonic() + 2
-        self.startup_deadline = 0
-        self.failures = 0
-        self.active = False
+        self.config["route"] = {"auto_detect_interface": True, **self.config.get("route", {})}
+        self.outbound = {
+            "type": "socks", "tag": "relay", "server": "127.0.0.1", "server_port": port,
+            "version": "5", "network": "tcp", "inet4_bind_address": "127.0.0.1",
+            "username": "freedom", "password": secret,
+        }
 
-    def configure(self, config):
-        config["experimental"] = {"clash_api": {
-            "external_controller": f"127.0.0.1:{self.control_port}", "secret": self.secret, "default_mode": "Rule",
-        }}
-        config["inbounds"].append({
-            "type": "http", "tag": "spotify-check", "listen": "127.0.0.1", "listen_port": self.probe_port,
-            "users": [{"username": route, "password": self.secret} for route in ("direct", "relay")],
-        })
-        rules = config["route"]["rules"]
-        for rule in rules:
-            rule["clash_mode"] = "SpotifyRelay"
-        spotify_rule = rules[0]
-        rules.insert(0, {"inbound": "spotify-check", "auth_user": "relay", "action": "route", "outbound": "spotify-proxy"})
-        if self.bootstrap_bypass:
-            rules.insert(2, {"network": "tcp", "process_path": self.bootstrap_bypass, "action": "route", "outbound": "direct"})
-        if self.ipv4_only:
-            rules.insert(1, {
-                "network": spotify_rule["network"], "process_name": spotify_rule["process_name"],
-                "clash_mode": spotify_rule["clash_mode"], "ip_version": 6, "action": "reject", "no_drop": True,
-            })
-        config["outbounds"][-1].update(username="freedom", password=self.secret)
-
-    def reachable(self, route):
-        auth = b64encode(f"{route}:{self.secret}".encode()).decode()
-        probes = (*SPOTIFY_PROBES, *SPOTIFY_WEB_PROBES) if route == "direct" or self.built_in else SPOTIFY_PROBES
-        timeout = 4 if route == "direct" else 6
-        for host, path, statuses in probes:
-            connection = HTTPSConnection("127.0.0.1", self.probe_port, timeout=timeout)
-            try:
-                connection.set_tunnel(host, 443, headers={"Proxy-Authorization": f"Basic {auth}"})
-                connection.request("GET", path, headers={"Connection": "close"})
-                status = connection.getresponse().status
-            except SSLCertVerificationError:
-                if sys.platform != "darwin":
-                    return False
-                status = self.macos_probe_status(route, host, path, timeout)
-            except (OSError, HTTPException):
-                return False
-            finally:
-                connection.close()
-            if status not in statuses:
-                return False
-        return True
-
-    def macos_probe_status(self, route, host, path, timeout):
-        try:
-            response = subprocess.run(
-                ["/usr/bin/curl", "--disable", "--config", "-", "--silent", "--proto", "=https", "--noproxy", "",
-                 "--proxy", f"http://127.0.0.1:{self.probe_port}", "--output", os.devnull,
-                 "--write-out", "%{http_code}", "--max-time", str(timeout), "--", f"https://{host}{path}"],
-                input=f'proxy-user = "{route}:{self.secret}"\n', env=macos_curl_environment(),
-                capture_output=True, text=True, timeout=timeout + 2,
-            )
-            return int(response.stdout) if response.returncode == 0 else 0
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            return 0
-
-    def set_mode(self, mode):
-        connection = HTTPConnection("127.0.0.1", self.control_port, timeout=2)
-        try:
-            connection.request("PATCH", "/configs", body=json.dumps({"mode": mode}), headers={
-                "Authorization": f"Bearer {self.secret}", "Content-Type": "application/json",
-            })
-            return connection.getresponse().status == 204
-        except (OSError, HTTPException):
-            return False
-        finally:
-            connection.close()
-
-    def update(self, executable, path, group):
-        if self.process is not None and (
-            self.process.poll() is not None or (self.bootstrap is not None and self.bootstrap.poll() is not None)
-        ):
-            if self.active and not self.set_mode("Rule"):
-                return
-            self.close()
-            print("Spotify relay stopped. Continuing with the direct connection.", flush=True)
-            self.next_probe = monotonic() + 20
-            self.active = False
-            self.failures = 0
-        if self.active or monotonic() < self.next_probe:
-            return
-        self.next_probe = monotonic() + 4
-        if self.process is not None:
-            if self.reachable("relay") and self.process.poll() is None and self.set_mode("SpotifyRelay"):
-                self.active = True
-                print("Spotify relay is ready. Spotify Desktop and Web Player now use it.", flush=True)
-            elif monotonic() >= self.startup_deadline:
-                self.close()
-                self.next_probe = monotonic() + 20
-                print("Spotify relay did not become ready. Continuing with the direct connection.", flush=True)
-            return
-        if self.built_in:
-            print("Starting the built-in Spotify relay.", flush=True)
-        else:
-            if self.reachable("direct"):
-                self.failures = 0
-                self.next_probe = monotonic() + 20
-                return
-            self.failures += 1
-            if self.failures < 2:
-                return
-            print("Spotify's direct connection failed. Starting the configured relay.", flush=True)
-        self.failures = 0
-        try:
-            self.start(executable, path, group)
-        except OSError:
-            self.close()
-            self.next_probe = monotonic() + 20
-            print("Could not start the Spotify relay. Continuing with the direct connection.", flush=True)
-
-    def start(self, executable, path, group):
+    @contextmanager
+    def run(self, executable, directory, group):
+        path = Path(directory) / "relay.json"
+        path.write_text(json.dumps(self.config), encoding="utf-8")
         options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if self.bootstrap_command and (self.bootstrap is None or self.bootstrap.poll() is not None):
-            self.bootstrap = subprocess.Popen(self.bootstrap_command, cwd=self.bootstrap_directory,
-                                              env=self.bootstrap_environment, **options)
-        self.process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
-        self.startup_deadline = monotonic() + 240
-
-    def close(self):
-        try:
-            if self.process is not None:
-                stop_child(self.process, timeout=8)
-                self.process = None
-        finally:
+        with ExitStack() as children:
             if self.bootstrap is not None:
-                stop_child(self.bootstrap, timeout=8)
-                self.bootstrap = None
+                bootstrap = subprocess.Popen(self.bootstrap, **options)
+                children.callback(stop_child, bootstrap, 8)
+            process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
+            children.callback(stop_child, process, 8)
+            yield process
 
 
 def run_sing_box(executable, config, relay=None):
     windows = sys.platform == "win32"
-    preflight = sys.platform == "darwin" and relay is not None and relay.built_in and config["inbounds"][0]["type"] == "tun"
     stopping = False
 
     def request_stop(*_):
         nonlocal stopping
         stopping = True
-
-    def wait_for_relay(backend, deadline):
-        while not stopping and monotonic() < deadline and backend.poll() is None and relay.process.poll() is None:
-            if relay.reachable("relay"):
-                return True
-            sleep(1)
-        return False
 
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGBREAK if windows else signal.SIGHUP)
     previous = {signum: signal.signal(signum, request_stop) for signum in signals}
@@ -1030,43 +907,23 @@ def run_sing_box(executable, config, relay=None):
     try:
         with TemporaryDirectory() as directory, ExitStack() as cleanup:
             path = Path(directory) / "config.json"
-            relay_path = Path(directory) / "spotify-relay.json"
-            if relay is not None:
-                cleanup.callback(relay.close)
-                relay_path.write_text(json.dumps(relay.config), encoding="utf-8")
-            if preflight and not stopping:
-                print("Starting the built-in Spotify relay before changing macOS routes.", flush=True)
-                probe_config = sing_box_config(True, tls_mode="direct", spotify_relay=relay)
-                probe_config["inbounds"].pop(0)
-                probe_path = Path(directory) / "spotify-check.json"
-                probe_path.write_text(json.dumps(probe_config), encoding="utf-8")
-                relay.start(executable, relay_path, group)
-                with subprocess.Popen([executable, "run", "-c", str(probe_path)], stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, **group) as probe:
-                    try:
-                        ready = wait_for_relay(probe, relay.startup_deadline)
-                    finally:
-                        stop_child(probe)
-                if not ready and not stopping:
-                    raise RuntimeError("The built-in Spotify relay did not become ready. macOS kept its original routes.")
-                config["experimental"]["clash_api"]["default_mode"] = "SpotifyRelay"
+            relay_process = None
+            if relay is not None and not stopping:
+                try:
+                    relay_process = cleanup.enter_context(relay.run(executable, directory, group))
+                except OSError:
+                    print("Could not start the relay. Continuing with direct routing.", file=sys.stderr, flush=True)
             if stopping:
                 return 130
             path.write_text(json.dumps(config), encoding="utf-8")
             print("Starting Freedom. Press Ctrl+C to stop.", flush=True)
             with subprocess.Popen([executable, "run", "-c", str(path)], **group) as backend:
                 try:
-                    if preflight:
-                        ready = wait_for_relay(backend, monotonic() + 35)
-                        if stopping:
-                            return 130
-                        if not ready:
-                            raise RuntimeError("The Spotify relay lost connectivity after routing changed. Restoring macOS routes.")
-                        relay.active = True
-                        print("Spotify relay is ready. Spotify Desktop and Web Player now use it.", flush=True)
                     while not stopping and backend.poll() is None:
-                        if relay is not None:
-                            relay.update(executable, relay_path, group)
+                        if relay_process is not None and relay_process.poll() is not None:
+                            cleanup.close()
+                            relay_process = None
+                            print("The relay stopped. Continuing with direct routing.", file=sys.stderr, flush=True)
                         sleep(0.2)
                 finally:
                     stop_child(backend)
@@ -1076,10 +933,10 @@ def run_sing_box(executable, config, relay=None):
             signal.signal(signum, handler)
 
 
-def run_native_redirect(spotify_proxy=None, tls_mode="auto", relay_profile=None):
-    flags = ["--spotify-proxy", spotify_proxy.geturl()] if spotify_proxy else []
+def run_native_redirect(relay_proxy=None, tls_mode="auto", relay_profile=None):
+    flags = ["--relay-proxy", relay_proxy.geturl()] if relay_proxy else []
     if relay_profile is not None:
-        flags.extend(["--spotify-relay", str(relay_profile.absolute())])
+        flags.extend(["--relay-profile", str(relay_profile.absolute())])
     if tls_mode != "auto":
         flags.extend(["--tls-mode", tls_mode])
     if sys.platform == "win32":
@@ -1100,17 +957,30 @@ def run_native_redirect(spotify_proxy=None, tls_mode="auto", relay_profile=None)
         os.execv(sudo, [sudo, "--", *elevation_command(*flags)])
     backend = ensure_sing_box(privileged=True)
     with route_lock(), ExitStack() as resources:
-        settings = read_spotify_relay(relay_profile) if spotify_proxy is None else None
-        relay = SpotifyRelay(settings) if settings is not None else None
-        if spotify_proxy is None and relay is None:
-            try:
-                relay = resources.enter_context(built_in_spotify_relay(backend))
-            except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError, tarfile.TarError) as error:
-                print(f"Built-in Spotify relay setup failed. Continuing with the direct route. {error}",
-                      file=sys.stderr, flush=True)
-        adaptive = resources.enter_context(adaptive_tls_listener()) if tls_mode == "auto" else None
-        config = sing_box_config(False, spotify_proxy, tls_mode, existing_route_prefixes(),
-                                 spotify_relay=relay, ipv6=has_ipv6_route(), adaptive_tls=adaptive)
+        routes = existing_route_prefixes()
+        relay = adaptive = None
+        if tls_mode == "auto" and routes is not None:
+            if relay_proxy is not None:
+                host = relay_proxy.hostname
+                relay = Relay({"outbounds": [{
+                    "server": host, "server_port": relay_proxy.port or 443,
+                    **({"type": "socks", "version": "5", "inet4_bind_address": host} if relay_proxy.scheme == "socks5"
+                       else {"type": "http", "tls": {"enabled": True, "server_name": host}}),
+                }], "route": {"default_domain_resolver": "system"},
+                    "dns": {"servers": [{"type": "local", "tag": "system"}]}})
+            else:
+                settings = read_relay_profile(relay_profile)
+                if settings is not None:
+                    relay = Relay(settings)
+                else:
+                    try:
+                        relay = resources.enter_context(built_in_relay(backend))
+                    except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError, tarfile.TarError) as error:
+                        print(f"Built-in relay setup failed. Continuing with direct routing. {error}",
+                              file=sys.stderr, flush=True)
+        if tls_mode == "auto":
+            adaptive = resources.enter_context(adaptive_tls_listener(relay, routes or ()))
+        config = sing_box_config(False, tls_mode, routes or (), relay=relay, ipv6=has_ipv6_route(), adaptive_tls=adaptive)
         return run_sing_box(backend, config, relay)
 
 
@@ -1118,13 +988,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--proxy-only", action="store_true", help="Run the HTTP proxy for manual client configuration.")
-    mode.add_argument("--spotify-proxy", type=parse_spotify_proxy, metavar="URL",
-                      help="Route Spotify Desktop and Web Player through an HTTPS or local SOCKS5 proxy.")
-    mode.add_argument("--spotify-relay", type=Path, metavar="FILE",
-                      help="Start a configured sing-box relay when Spotify cannot connect directly.")
+    mode.add_argument("--relay-proxy", type=parse_relay_proxy, metavar="URL",
+                      help="Use an HTTPS or local SOCKS5 proxy as the TLS fallback relay.")
+    mode.add_argument("--relay-profile", type=Path, metavar="FILE",
+                      help="Use a trusted sing-box JSON profile as the TLS fallback relay.")
     parser.add_argument("--tls-mode", choices=("records", "packets", "direct"),
                         help="Override automatic TLS handling with records, packets, or direct connections.")
     options = parser.parse_args()
+    if options.tls_mode and (options.relay_proxy or options.relay_profile):
+        parser.error("Relay options require automatic TLS handling.")
 
     if sys.platform not in ("linux", "darwin", "win32"):
         parser.error("Freedom supports Linux, macOS, and Windows.")
@@ -1140,7 +1012,7 @@ def main():
                 os.environ["LD_LIBRARY_PATH"] = original
     if options.proxy_only:
         return run_sing_box(ensure_sing_box(), sing_box_config(proxy_only=True, tls_mode=options.tls_mode or "records"))
-    return run_native_redirect(options.spotify_proxy, options.tls_mode or "auto", options.spotify_relay)
+    return run_native_redirect(options.relay_proxy, options.tls_mode or "auto", options.relay_profile)
 
 
 if __name__ == "__main__":
