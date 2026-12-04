@@ -56,7 +56,7 @@ def main():
             with tarfile.open(bundled) as package:
                 package.extractall(directory, filter="data")
             tor = directory / "tor" / ("tor.exe" if windows else "tor")
-            tor_dependency = patch.dict(app["built_in_relay"].__globals__, ensure_tor=lambda: tor)
+            tor_dependency = patch.dict(app["main"].__globals__, ensure_tor=lambda: tor)
         with tor_dependency:
             relay = cleanup.enter_context(app["built_in_relay"](executable))
         relay_process = cleanup.enter_context(relay.run(executable, directory, group))
