@@ -852,9 +852,13 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             return
 
 
+class TLSFallbackServer(ThreadingHTTPServer):
+    request_queue_size = socket.SOMAXCONN
+
+
 @contextmanager
 def adaptive_tls_listener(relay=None, system_routes=()):
-    with ThreadingHTTPServer(("127.0.0.1", 0), TLSFallbackHandler) as server:
+    with TLSFallbackServer(("127.0.0.1", 0), TLSFallbackHandler) as server:
         server.egress_port = loopback_port()
         server.secret = token_hex(24)
         server.authorization = b"Basic " + b64encode(f"freedom:{server.secret}".encode("ascii"))
