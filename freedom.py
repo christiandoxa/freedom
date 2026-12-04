@@ -474,6 +474,12 @@ def sing_box_config(proxy_only, spotify_proxy=None, tls_mode="records", system_r
         if spotify_relay is not None:
             spotify_relay.configure(config)
     if fragment:
+        if not proxy_only:
+            # Give clients a fast fallback to the TCP handshake that Freedom can fragment.
+            rules.extend([
+                {"network": "udp", "port": 443, "action": "sniff", "sniffer": ["quic"]},
+                {"network": "udp", "port": 443, "protocol": "quic", "action": "reject", "no_drop": True},
+            ])
         rules.append({"network": "tcp", "action": "route-options", fragment: True})
     return config
 

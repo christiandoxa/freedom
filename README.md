@@ -2,6 +2,8 @@
 
 Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. The routing covers TCP and UDP ports without an IP or domain list. TLS record fragmentation applies to TCP ClientHello messages carrying a hostname on any port. Other traffic uses direct forwarding. Connectivity depends on the network and destination.
 
+In TUN mode, TLS fragmentation rejects detected QUIC traffic on UDP port 443 so browsers can retry HTTPS over TCP. `--tls-mode direct` allows QUIC through the ordinary route.
+
 ## Standalone releases
 
 Download the archive for your OS and CPU from [GitHub Releases](https://github.com/christiandoxa/freedom/releases) and extract the entire `freedom` folder. Each archive includes Python, its libraries, and the verified Tor Expert Bundle used by the built-in Spotify relay.

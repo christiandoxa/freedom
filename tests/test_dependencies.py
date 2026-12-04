@@ -42,7 +42,7 @@ class DependencyTests(unittest.TestCase):
         for url, protocol, port in (("https://proxy.example", "http", 443), ("socks5://127.0.0.1:1080", "socks", 1080)):
             with self.subTest(url=url):
                 config = freedom.sing_box_config(False, freedom.parse_spotify_proxy(url))
-                rule, sniff, quic, web, fragment = config["route"]["rules"]
+                rule, sniff, quic, web, *_, fragment = config["route"]["rules"]
                 outbound = config["outbounds"][-1]
                 self.assertEqual(config["route"]["final"], "direct")
                 self.assertEqual(rule["network"], "tcp")
@@ -180,6 +180,15 @@ class DependencyTests(unittest.TestCase):
                 rules = freedom.sing_box_config(proxy_only=True, tls_mode=mode)["route"]["rules"]
                 expected = [{"network": "tcp", "action": "route-options", option: True}] if option else []
                 self.assertEqual(rules, expected)
+
+    def test_quic_rejection_is_limited_to_tun_fragmentation_modes(self):
+        sniff = {"network": "udp", "port": 443, "action": "sniff", "sniffer": ["quic"]}
+        reject = {"network": "udp", "port": 443, "protocol": "quic", "action": "reject", "no_drop": True}
+        self.assertEqual(freedom.sing_box_config(proxy_only=False, tls_mode="direct")["route"]["rules"], [])
+        for mode in ("records", "packets"):
+            with self.subTest(mode=mode):
+                rules = freedom.sing_box_config(proxy_only=False, tls_mode=mode)["route"]["rules"]
+                self.assertEqual(rules[:-1], [sniff, reject])
 
     @patch("freedom.socket.socket")
     def test_tun_uses_ipv6_only_when_the_system_has_an_outbound_route(self, socket):

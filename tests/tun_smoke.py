@@ -37,7 +37,7 @@ def route_device(address, prefix):
             f"Get-NetRoute -DestinationPrefix '{prefix}' -ErrorAction SilentlyContinue | "
             "Select-Object -ExpandProperty InterfaceIndex",
         ]
-        return subprocess.run(command, capture_output=True, text=True, timeout=10).stdout.strip()
+        return subprocess.run(command, capture_output=True, text=True, timeout=30).stdout.strip()
     if sys.platform == "darwin":
         family = "-inet6" if ":" in address else "-inet"
         result = subprocess.run(["/sbin/route", "-n", "get", family, address], capture_output=True, text=True, timeout=5)
@@ -88,10 +88,10 @@ def serve_udp():
             thread.join()
 
 
-def verify_udp(address):
+def verify_udp(address, port):
     with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(5)
-        client.connect((address, UDP_PORT))
+        client.connect((address, port))
         client.sendall(BODY)
         assert client.recv(4096) == BODY
 
@@ -125,7 +125,7 @@ def main():
             desktop_rule = next(rule for rule in config["route"]["rules"] if "process_name" in rule and "outbound" in rule)
             desktop_rule.update(process_name=[Path(sys.executable).resolve().name, "Python"], port=TLS_PORT)
             origins = [("tcp", HTTP_PORT, http_port), ("tcp", TLS_PORT, tls_port),
-                       ("tcp", WEB_PORT, tls_port), ("udp", UDP_PORT, udp_port)]
+                       ("tcp", WEB_PORT, tls_port), ("udp", UDP_PORT, udp_port), ("udp", WEB_PORT, udp_port)]
             for network, external, origin in origins:
                 config["route"]["rules"].append({
                     "network": network, "port": external, "action": "route-options",
@@ -149,12 +149,13 @@ def main():
                 for address in TEST_IPS:
                     verify_http(address, HTTP_PORT)
                     verify_http(address, TLS_PORT, client_tls)
-                    verify_udp(address)
+                    verify_udp(address, UDP_PORT)
                 verify_http(TEST_IPS[0], WEB_PORT, client_tls, WEB_HOST)
                 assert relay.set_mode("SpotifyRelay"), "Freedom could not select the relay."
                 for address in TEST_IPS:
                     verify_http(address, WEB_PORT, client_tls, WEB_HOST, RELAY_BODY)
                     verify_http(address, WEB_PORT, client_tls)
+                    verify_udp(address, WEB_PORT)
                 verify_http(TEST_IPS[0], TLS_PORT, client_tls, expected=RELAY_BODY)
             finally:
                 if process.poll() is None:
