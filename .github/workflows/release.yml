@@ -63,6 +63,7 @@ jobs:
           "$FREEDOM_TEST_EXECUTABLE" --help
           python - <<'PY'
           from contextlib import ExitStack
+          import os
           from ssl import SSLCertVerificationError
           import sys
           from unittest.mock import patch
@@ -74,9 +75,19 @@ jobs:
               if sys.platform == 'darwin':
                   error = URLError(SSLCertVerificationError('Test missing Python CA'))
                   stack.enter_context(patch.object(freedom, 'urlopen', side_effect=error))
-              freedom.ensure_sing_box()
+              backend = freedom.ensure_sing_box()
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as destination:
+              print(f'FREEDOM_TEST_BACKEND={backend}', file=destination)
           PY
           python tests/proxy_smoke.py
+      - name: Test transparent redirection on the release runner
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo -n unshare --net /usr/bin/env "FREEDOM_TEST_BACKEND=$FREEDOM_TEST_BACKEND" "$(command -v python)" tests/tun_smoke.py ;;
+            macOS) sudo -n /usr/bin/env "FREEDOM_TEST_BACKEND=$FREEDOM_TEST_BACKEND" "$(command -v python)" tests/tun_smoke.py ;;
+            Windows) python tests/tun_smoke.py ;;
+          esac
       - name: Test the built-in relay with a fresh profile
         if: github.event_name == 'workflow_dispatch' && matrix.arch == 'x64' && runner.os != 'macOS'
         run: python tests/relay_live.py
