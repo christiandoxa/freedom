@@ -5,6 +5,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Existing release tag to build and publish
+        type: string
+        required: false
       relay_check_urls:
         description: Public HTTPS URLs for the live relay test (space separated)
         type: string
@@ -32,6 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
@@ -44,6 +49,7 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
+          import os
           from pathlib import Path
           import subprocess
           import sys
@@ -53,7 +59,12 @@ jobs:
 
           name, checksum = freedom.tor_archive_name()
           archive = Path('dist/freedom') / name
-          freedom.download_verified(f'https://dist.torproject.org/torbrowser/{freedom.TOR_VERSION}/{name}', checksum, archive)
+          mirror = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}/releases/download/{freedom.TOR_RELEASE}/{name}'
+          try:
+              freedom.download_verified(mirror, checksum, archive)
+          except RuntimeError:
+              source = f'https://archive.torproject.org/tor-package-archive/torbrowser/{freedom.TOR_VERSION}/{name}'
+              freedom.download_verified(source, checksum, archive)
           with TemporaryDirectory(ignore_cleanup_errors=sys.platform == 'win32') as temp, tarfile.open(archive) as package:
               package.extractall(temp, filter='data')
               tor = Path(temp) / 'tor' / ('tor.exe' if sys.platform == 'win32' else 'tor')
@@ -131,7 +142,7 @@ jobs:
           compression-level: 0
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || startsWith(inputs.release_tag, 'v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -148,7 +159,8 @@ jobs:
       - name: Publish on GitHub
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "Freedom $GITHUB_REF_NAME" \
+          gh release create "$RELEASE_TAG" release/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Freedom $RELEASE_TAG" \
             --notes 'Extract the entire folder. Run `./freedom` on Linux or macOS, or `.\freedom.exe` on Windows. Python and the Tor relay dependency are included. Automatic TLS fallback uses the result of each connection. Use `SHA256SUMS` to verify the archive.'
