@@ -3,6 +3,7 @@
 
 import argparse
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 import ctypes
 import hashlib
@@ -22,7 +23,7 @@ import signal
 import socket
 from ssl import (ALERT_DESCRIPTION_UNRECOGNIZED_NAME, MemoryBIO, PROTOCOL_TLS_CLIENT, PROTOCOL_TLS_SERVER,
                  SSLContext, SSLCertVerificationError, SSLError)
-from stat import S_ISLNK
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK
 import subprocess
 import sys
 import tarfile
@@ -738,15 +739,11 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
 
     def select_tls_stream(self, host, hello, candidates, dial, start):
         grace = 1.5
-        selected, response = first_response(candidates, self.connection, grace)
-        if selected is not None:
-            return selected, response
-
         relay = self.server.relay
-        with pending_tls_dial(lambda: dial(host, "fragmented", 3)) as (ready, take), ExitStack() as relay_dial:
+        with ExitStack() as direct_dials, ExitStack() as relay_dial:
+            ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "direct", 11)))
             pending = {ready: take}
             relay_ready = relay_stream = None
-            same_route_deadline = monotonic() + 8
 
             def wait_until(deadline, *, retry=False):
                 nonlocal relay_ready, relay_stream
@@ -760,6 +757,13 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         relay_stream = stream
                         relay_ready = None
                         relay_dial.close()
+
+            selected, response = wait_until(monotonic() + grace)
+            if selected is not None:
+                return selected, response
+            ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "fragmented", 3)))
+            pending[ready] = take
+            same_route_deadline = monotonic() + 11
 
             # Keep reading the direct streams while the backup dials and its DNS lookup run.
             selected, response = wait_until(monotonic() + grace)
@@ -839,11 +843,10 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         candidates.append(upstream.sock)
                         return upstream.sock
 
-                start(dial(target.hostname, "direct", 11))
                 if replayable:
                     selected, response = self.select_tls_stream(target.hostname, hello, candidates, dial, start)
                 else:
-                    selected, response = (candidates[0] if candidates else None), b""
+                    selected, response = start(dial(target.hostname, "direct", 11)), b""
                 if selected is None:
                     return
                 for candidate in candidates:
@@ -991,7 +994,19 @@ def riseup_profile(directory, gateways, credentials, socks_port):
     }
 
 
-def bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping):
+def tor_directory_cache(directory):
+    with suppress(OSError):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if not S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+        if sys.platform != "win32" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            return None
+        if os.access(directory, os.W_OK):
+            return directory
+
+
+def bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping, *, directory_cache=None):
     preferred = [line for line in bridges.get("obfs4", []) if line.split()[1].endswith((":443", ":80"))]
     alternatives = [line for kind in ("obfs4", "meek", "snowflake", "webtunnel") for line in bridges.get(kind, [])]
     attempts = iter((index, candidates, timeout) for index, (candidates, timeout) in
@@ -1007,6 +1022,10 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping):
         socks_port = loopback_port()
         command = [str(tor), "-f", str(torrc), "--DataDirectory", str(directory / f"tor-{attempt}"),
                    "--SocksPort", f"127.0.0.1:{socks_port}", "--Log", "notice stdout"]
+        if directory_cache is not None:
+            cached = tor_directory_cache(directory_cache / f"tor-{attempt}")
+            if cached is not None:
+                command.extend(["--CacheDirectory", str(cached)])
         lines = ["ClientOnly 1"]
         if candidates:
             protocols = ",".join(sorted({line.split()[0] for line in candidates}))
@@ -1028,12 +1047,15 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping):
                     continue
                 stop_child(process, timeout=8)
                 del active[process]
-            if next_attempt is not None and (not active or monotonic() >= next_start):
+            if next_attempt is not None and len(active) < 2 and (not active or monotonic() >= next_start):
                 attempt, candidates, timeout = next_attempt
+                if attempt == 2 and active:
+                    # Starting early should not shorten the time available to the last transport.
+                    timeout += max(0, max(deadline for _, _, deadline in active.values()) - monotonic())
                 launch(attempt, candidates, timeout)
                 next_attempt = next(attempts, None)
-                # Let a bridge start while the direct connection still has time to succeed.
-                next_start = monotonic() + (3 if attempt == 0 else timeout)
+                # Keep one slot for the next transport when a bootstrap stalls.
+                next_start = monotonic() + (3 if attempt == 0 else 15)
             stopping.wait(0.4)
     finally:
         for process in active:
@@ -1043,10 +1065,11 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping):
 
 
 @contextmanager
-def provision_riseup(backend, tor, lyrebird, bridges, relay, group, stopping):
+def provision_riseup(backend, tor, lyrebird, bridges, relay, group, stopping, *, directory_cache=None):
     with TemporaryDirectory(prefix="freedom-relay-") as scratch, ExitStack() as processes:
         directory = Path(scratch)
-        bootstrap, socks_port = bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping)
+        bootstrap, socks_port = bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping,
+                                             directory_cache=directory_cache)
         processes.callback(stop_child, bootstrap, 8)
 
         port = loopback_port()
@@ -1074,8 +1097,10 @@ def provision_riseup(backend, tor, lyrebird, bridges, relay, group, stopping):
                     stopping.wait(0.1)
             context = SSLContext(PROTOCOL_TLS_CLIENT)
             context.load_verify_locations(cadata=RISEUP_CA)
-            gateways = json.loads(request_riseup(port, secret, context, "config/eip-service.json", stopping))
-            credentials = request_riseup(port, secret, context, "cert", stopping)
+            with ThreadPoolExecutor(max_workers=1) as requests:
+                gateway_request = requests.submit(request_riseup, port, secret, context, "config/eip-service.json", stopping)
+                credentials = request_riseup(port, secret, context, "cert", stopping)
+                gateways = json.loads(gateway_request.result())
         finally:
             relay.setup_proxy = None
             stop_child(proxy, timeout=8)
@@ -1090,9 +1115,10 @@ def built_in_relay(backend):
     bridges = json.loads((transports / "pt_config.json").read_text(encoding="utf-8"))["bridges"]
     if not bridges or not lyrebird.is_file():
         raise RuntimeError("The verified Tor bundle is missing its default transport configuration.")
+    directory_cache = tor_directory_cache(tor.parent.parent / "directory-cache")
 
     def prepare(relay, group, stopping):
-        return provision_riseup(backend, tor, lyrebird, bridges, relay, group, stopping)
+        return provision_riseup(backend, tor, lyrebird, bridges, relay, group, stopping, directory_cache=directory_cache)
 
     return Relay({"ipv4_only": True, "bootstrap_bypass": [str(tor), str(lyrebird)]}, prepare)
 
@@ -1123,13 +1149,20 @@ class Relay:
     @contextmanager
     def run(self, executable, directory, group, stopping=None):
         options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stopping = stopping if stopping is not None else Event()
         with ExitStack() as children:
             config = self.config
-            transport = None
+            transport = api_env = None
             if self.prepare is not None:
-                profile, transport = children.enter_context(self.prepare(self, group, stopping or Event()))
+                profile, transport = children.enter_context(self.prepare(self, group, stopping))
                 config = {**config, **profile, "route": {**config["route"], **profile["route"]}}
-            if stopping is not None and stopping.is_set():
+                if any(endpoint["type"] == "openvpn-client" for endpoint in profile.get("endpoints", ())):
+                    port = loopback_port()
+                    secret = token_hex(24)
+                    config["services"] = [{"type": "api", "listen": "127.0.0.1", "listen_port": port,
+                                           "secret": secret, "dashboard": False}]
+                    api_env = {**os.environ, "BOX_API_URL": f"http://127.0.0.1:{port}", "BOX_API_SECRET": secret}
+            if stopping.is_set():
                 raise RuntimeError("Relay setup was interrupted.")
             path = Path(directory) / "relay.json"
             path.write_text(json.dumps(config), encoding="utf-8")
@@ -1138,6 +1171,8 @@ class Relay:
                 children.callback(stop_child, bootstrap, 8)
             process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
             children.callback(stop_child, process, 8)
+            if api_env is not None:
+                self.wait_for_openvpn(executable, process, transport, api_env, stopping)
             self.transport = transport
             self.process = process
             try:
@@ -1145,6 +1180,22 @@ class Relay:
             finally:
                 self.process = None
                 self.transport = None
+
+    @staticmethod
+    def wait_for_openvpn(executable, process, transport, api_env, stopping):
+        deadline = monotonic() + 90
+        while (not stopping.is_set() and process.poll() is None
+               and (transport is None or transport.poll() is None)):
+            with suppress(subprocess.TimeoutExpired):
+                status = subprocess.run([executable, "api", "openvpn", "status"], env=api_env,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        encoding="utf-8", errors="replace", timeout=2)
+                if status.returncode == 0 and any(line.split() == ["State:", "connected"]
+                                                  for line in status.stdout.splitlines()):
+                    return
+            if monotonic() >= deadline or stopping.wait(0.5):
+                break
+        raise RuntimeError("The relay tunnel did not connect.")
 
     @property
     def available(self):

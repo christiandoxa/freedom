@@ -8,7 +8,7 @@ from pathlib import Path
 import socket
 from ssl import MemoryBIO, PROTOCOL_TLS_CLIENT, SSLContext, SSLWantReadError, SSLCertVerificationError
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
@@ -54,36 +54,73 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(profile["route"]["final"], "riseup")
             self.assertEqual(profile["outbounds"][0]["server_port"], 1080)
 
-    @patch("freedom.stop_child")
-    @patch("freedom.loopback_port", side_effect=[1080, 1081])
-    def test_bridge_can_finish_during_the_direct_bootstrap(self, _, stop_child):
-        elapsed = 0
-        started = []
-        direct = Mock(poll=lambda: None)
-        bridge = Mock(poll=lambda: None)
+    def test_bridge_bootstraps_overlap_with_at_most_two_processes(self):
+        bridges = {"obfs4": ["obfs4 192.0.2.1:443"], "webtunnel": ["webtunnel 192.0.2.2:443"]}
+        for winner, ready_at in ((1, 0), (2, 0), (2, 110)):
+            with self.subTest(winner=winner, ready_at=ready_at):
+                elapsed = 0
+                started = []
+                running = set()
+                ready_log = None
 
-        def launch(command, stdout, **_):
-            started.append(elapsed)
-            if len(started) == 1:
-                return direct
-            self.assertIn("127.0.0.1:1081", command)
-            stdout.write(b"Bootstrapped 100%")
-            stdout.flush()
-            return bridge
+                def launch(command, stdout, **_):
+                    nonlocal ready_log
+                    self.assertLess(len(running), 2)
+                    attempt = len(started)
+                    port = 1080 + attempt
+                    self.assertIn(f"127.0.0.1:{port}", command)
+                    self.assertEqual(command[command.index("--CacheDirectory") + 1],
+                                     str(directory_cache / f"tor-{attempt}"))
+                    self.assertEqual(command[command.index("--DataDirectory") + 1], str(Path(directory) / f"tor-{attempt}"))
+                    if attempt == winner:
+                        ready_log = Path(stdout.name)
+                    process = Mock(poll=lambda: None)
+                    started.append((elapsed, process))
+                    running.add(process)
+                    return process
 
-        def wait(seconds):
-            nonlocal elapsed
-            elapsed += seconds
+                def wait(seconds):
+                    nonlocal elapsed, ready_log
+                    elapsed += seconds
+                    if ready_log is not None and elapsed >= ready_at:
+                        ready_log.write_text("Bootstrapped 100%", encoding="utf-8")
+                        ready_log = None
 
-        with TemporaryDirectory() as directory, patch("freedom.monotonic", side_effect=lambda: elapsed), \
-                patch("freedom.subprocess.Popen", side_effect=launch):
-            stopping = Mock(is_set=lambda: False, wait=wait)
-            process, port = freedom.bootstrap_tor(Path("tor"), Path("lyrebird"),
-                                                  {"obfs4": ["obfs4 192.0.2.1:443"]}, Path(directory), {}, stopping)
-        self.assertEqual((process, port), (bridge, 1081))
-        self.assertEqual(started[0], 0)
-        self.assertLess(started[1], 18)
-        stop_child.assert_called_once_with(direct, timeout=8)
+                with TemporaryDirectory() as directory, patch("freedom.monotonic", side_effect=lambda: elapsed), \
+                        patch("freedom.subprocess.Popen", side_effect=launch), \
+                        patch("freedom.loopback_port", side_effect=[1080, 1081, 1082]), \
+                        patch("freedom.stop_child", side_effect=lambda process, timeout: running.remove(process)):
+                    stopping = Mock(is_set=lambda: False, wait=wait)
+                    directory_cache = freedom.tor_directory_cache(Path(directory) / "directory-cache")
+                    process, port = freedom.bootstrap_tor(Path("tor"), Path("lyrebird"), bridges,
+                                                          Path(directory), {}, stopping, directory_cache=directory_cache)
+                self.assertEqual((process, port), (started[winner][1], 1080 + winner))
+                self.assertLess(started[1][0], 18)
+                self.assertLess(started[winner][0], 20)
+                self.assertEqual(running, {process})
+
+    def test_tor_cache_ignores_a_file_at_the_cache_path(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "directory-cache"
+            path.write_text("fixture", encoding="utf-8")
+            self.assertIsNone(freedom.tor_directory_cache(path))
+
+    def test_relay_gateway_directory_and_certificate_are_requested_together(self):
+        started = Barrier(2, timeout=3)
+        transport = Mock()
+        profiles = Mock(return_value={"route": {}})
+
+        def request(_port, _secret, _context, path, _stopping):
+            started.wait()
+            return b"{}" if path == "config/eip-service.json" else b"certificate"
+
+        with patch("freedom.bootstrap_tor", return_value=(transport, 1080)), \
+                patch("freedom.subprocess.Popen"), patch("freedom.stop_child"), \
+                patch("freedom.socket.create_connection"), patch("freedom.request_riseup", side_effect=request), \
+                patch("freedom.riseup_profile", profiles):
+            with freedom.provision_riseup("sing-box", Path("tor"), Path("lyrebird"), {}, Mock(), {}, Event()) as result:
+                self.assertEqual(result, ({"route": {}}, transport))
+        self.assertEqual(profiles.call_args.args[1:], ({}, b"certificate", 1080))
 
     def test_standalone_elevation_relaunches_the_executable(self):
         args = ["--relay-proxy", "https://proxy.example:443", "--tls-mode", "packets"]
@@ -144,6 +181,30 @@ class DependencyTests(unittest.TestCase):
             with relay.run("sing-box", directory, {}):
                 self.fail("The relay did not start.")
         stop.assert_called_once_with(bootstrap, 8)
+
+    @patch("freedom.stop_child")
+    @patch("freedom.subprocess.Popen", return_value=Mock(poll=lambda: None))
+    @patch("freedom.subprocess.run")
+    def test_builtin_relay_becomes_available_after_openvpn_connects(self, command, _popen, _stop):
+        @contextmanager
+        def prepare(*_):
+            yield {"route": {}, "endpoints": [{"type": "openvpn-client"}]}, None
+
+        relay = freedom.Relay({}, prepare)
+        states = iter(("connecting", "connected"))
+
+        def status(*args, **kwargs):
+            self.assertFalse(relay.available)
+            self.assertEqual(args[0], ["sing-box", "api", "openvpn", "status"])
+            self.assertTrue(kwargs["env"]["BOX_API_SECRET"])
+            return Mock(returncode=0, stdout=f"State:   {next(states)}\n")
+
+        command.side_effect = status
+        stopping = Mock(is_set=lambda: False, wait=lambda _: False)
+        with TemporaryDirectory() as directory, relay.run("sing-box", directory, {}, stopping):
+            self.assertTrue(relay.available)
+        self.assertFalse(relay.available)
+        self.assertEqual(command.call_count, 2)
 
     def test_relay_recovers_from_setup_and_transport_failures_without_restarting_the_tunnel(self):
         starting = Event()
@@ -306,10 +367,10 @@ class DependencyTests(unittest.TestCase):
                         backup_peer.settimeout(3)
                         self.assertEqual(backup_peer.recv(1), b"")
 
-    def test_ready_relay_does_not_wait_for_pending_fragmented_dial(self):
+    def test_ready_relay_does_not_wait_for_pending_direct_dials(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
         response = b"relay response"
-        release_fragmented = Event()
+        release_direct = Event()
         fragmented_started = Event()
         upstream, origin = socket.socketpair()
 
@@ -318,7 +379,7 @@ class DependencyTests(unittest.TestCase):
                 return Mock(sock=upstream, close=upstream.close)
             if path == "fragmented":
                 fragmented_started.set()
-                release_fragmented.wait(timeout=6)
+            release_direct.wait(timeout=6)
             raise ConnectionRefusedError
 
         with upstream, origin, patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
@@ -329,13 +390,13 @@ class DependencyTests(unittest.TestCase):
             client.connect()
             client.sock.sendall(hello)
             try:
-                self.assertTrue(fragmented_started.wait(timeout=1))
+                self.assertTrue(fragmented_started.wait(timeout=3))
                 origin.settimeout(2.5)
                 self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
                 origin.sendall(response)
                 self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
             finally:
-                release_fragmented.set()
+                release_direct.set()
 
     def test_client_disconnect_stops_tls_failover(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
