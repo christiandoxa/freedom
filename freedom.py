@@ -626,21 +626,21 @@ def pending_tls_dial(dial):
                     result.close()
 
 
-def first_response(streams, client, timeout, *, wait_when_empty=False, dial_ready=None):
+def first_response(streams, client, timeout, *, wait_when_empty=False, dial_ready=()):
     deadline = monotonic() + timeout
     with DefaultSelector() as selector:
         selector.register(client, EVENT_READ)
         for stream in streams:
             selector.register(stream, EVENT_READ)
-        if dial_ready is not None:
-            selector.register(dial_ready, EVENT_READ)
-        while (streams or wait_when_empty or dial_ready is not None) and selector.get_map():
+        for event in dial_ready:
+            selector.register(event, EVENT_READ)
+        while (streams or wait_when_empty or dial_ready) and selector.get_map():
             ready = selector.select(max(0, deadline - monotonic()))
             if not ready:
                 break
             for key, _ in ready:
                 stream = key.fileobj
-                if stream is dial_ready:
+                if stream in dial_ready:
                     return stream, b""
                 if stream is client:
                     if not client.recv(1, socket.MSG_PEEK):
@@ -738,56 +738,64 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
 
     def select_tls_stream(self, host, hello, candidates, dial, start):
         grace = 1.5
-        same_route_timeout = 8
         selected, response = first_response(candidates, self.connection, grace)
         if selected is not None:
             return selected, response
 
-        with pending_tls_dial(lambda: dial(host, "fragmented", 3)) as (ready, take):
-            selected, response = first_response(candidates, self.connection, 3, dial_ready=ready)
-            if selected is ready:
-                start(take())
-            elif selected is not None:
-                return selected, response
         relay = self.server.relay
-        if relay is None or not relay.available:
-            return first_response(candidates, self.connection, same_route_timeout)
-        selected, response = first_response(candidates, self.connection, grace)
-        if selected is not None:
-            return selected, response
+        with pending_tls_dial(lambda: dial(host, "fragmented", 3)) as (ready, take), ExitStack() as relay_dial:
+            pending = {ready: take}
+            relay_ready = relay_stream = None
+            same_route_deadline = monotonic() + 8
 
-        address = relay_destination(host, hello, relay.ipv4_only, self.server.excluded_routes)
-        if address is None:
-            return first_response(candidates, self.connection, same_route_timeout - grace)
-        selected, response = first_response(candidates, self.connection, 0)
-        if selected is not None:
-            return selected, response
+            def wait_until(deadline, *, retry=False):
+                nonlocal relay_ready, relay_stream
+                while True:
+                    selected, response = first_response(candidates, self.connection, max(0, deadline - monotonic()),
+                                                        wait_when_empty=retry, dial_ready=pending)
+                    if selected not in pending:
+                        return selected, response
+                    stream = start(pending.pop(selected)())
+                    if selected is relay_ready:
+                        relay_stream = stream
+                        relay_ready = None
+                        relay_dial.close()
 
-        relay_stream = None
-        ready = None
-        deadline = monotonic() + 15
-        with ExitStack() as relay_dial:
+            # Keep reading the direct streams while the backup dials and its DNS lookup run.
+            selected, response = wait_until(monotonic() + grace)
+            if selected is not None:
+                return selected, response
+            excluded = self.server.excluded_routes
+            if relay is None or not relay.available or relay_address(host, excluded) is None:
+                return wait_until(same_route_deadline)
+
+            address = None
+            lookup_finished = False
+
+            def dial_relay(timeout):
+                nonlocal address, lookup_finished
+                if not lookup_finished:
+                    address = relay_destination(host, hello, relay.ipv4_only, excluded)
+                    lookup_finished = True
+                if address is not None:
+                    return dial(address, "relay", timeout)
+
+            deadline = monotonic() + 15
             for interval in (1, 2, 4, 7, 1):
                 now = monotonic()
                 remaining = deadline - now
                 if remaining <= 0:
                     break
-                if not relay.available:
+                if not relay.available or (lookup_finished and address is None):
+                    pending.pop(relay_ready, None)
                     relay_dial.close()
-                    return first_response(candidates, self.connection, remaining)
-                if ready is None and relay_stream not in candidates:
-                    ready, take = relay_dial.enter_context(
-                        pending_tls_dial(lambda remaining=remaining: dial(address, "relay", remaining))
+                    return wait_until(same_route_deadline)
+                if relay_ready is None and relay_stream not in candidates:
+                    relay_ready, take = relay_dial.enter_context(
+                        pending_tls_dial(lambda remaining=remaining: dial_relay(remaining))
                     )
-                until = min(deadline, now + interval)
-                selected, response = first_response(candidates, self.connection, max(0, until - monotonic()),
-                                                    wait_when_empty=True, dial_ready=ready)
-                if ready is not None and selected is ready:
-                    relay_stream = start(take())
-                    relay_dial.close()
-                    ready = None
-                    selected, response = first_response(candidates, self.connection, max(0, until - monotonic()),
-                                                        wait_when_empty=True)
+                    pending[relay_ready] = take
+                selected, response = wait_until(min(deadline, now + interval), retry=True)
                 if selected is not None:
                     return selected, response
         return None, b""

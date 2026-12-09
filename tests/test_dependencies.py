@@ -260,7 +260,7 @@ class DependencyTests(unittest.TestCase):
     def test_pending_backup_dial_does_not_delay_ready_direct_tls(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
         response = b"direct response"
-        for delayed_path in ("fragmented", "relay"):
+        for delayed_path in ("fragmented", "relay", "lookup"):
             with self.subTest(path=delayed_path):
                 backup_started = Event()
                 release_backup = Event()
@@ -277,8 +277,16 @@ class DependencyTests(unittest.TestCase):
                         raise TimeoutError
                     return Mock(sock=backup, close=backup.close)
 
+                def resolve(host, *_):
+                    if delayed_path == "lookup":
+                        backup_started.set()
+                        release_backup.wait(timeout=8)
+                        return None
+                    return host
+
                 with direct, origin, backup, backup_peer, \
                         patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                        patch("freedom.relay_destination", side_effect=resolve), \
                         freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret), \
                         closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
                     auth = b64encode(f"freedom:{secret}".encode()).decode()
@@ -294,8 +302,40 @@ class DependencyTests(unittest.TestCase):
                         self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
                     finally:
                         release_backup.set()
-                    backup_peer.settimeout(3)
-                    self.assertEqual(backup_peer.recv(1), b"")
+                    if delayed_path != "lookup":
+                        backup_peer.settimeout(3)
+                        self.assertEqual(backup_peer.recv(1), b"")
+
+    def test_ready_relay_does_not_wait_for_pending_fragmented_dial(self):
+        hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+        response = b"relay response"
+        release_fragmented = Event()
+        fragmented_started = Event()
+        upstream, origin = socket.socketpair()
+
+        def connect_egress(_handler, _host, _port, path, _timeout):
+            if path == "relay":
+                return Mock(sock=upstream, close=upstream.close)
+            if path == "fragmented":
+                fragmented_started.set()
+                release_fragmented.wait(timeout=6)
+            raise ConnectionRefusedError
+
+        with upstream, origin, patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret), \
+                closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            auth = b64encode(f"freedom:{secret}".encode()).decode()
+            client.set_tunnel("8.8.8.8", 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+            client.connect()
+            client.sock.sendall(hello)
+            try:
+                self.assertTrue(fragmented_started.wait(timeout=1))
+                origin.settimeout(2.5)
+                self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
+                origin.sendall(response)
+                self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
+            finally:
+                release_fragmented.set()
 
     def test_client_disconnect_stops_tls_failover(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
