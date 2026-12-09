@@ -969,6 +969,8 @@ def riseup_profile(directory, gateways, credentials, socks_port):
         "endpoints": [{
             "type": "openvpn-client", "tag": "riseup", "mode": "tls", "network": "tcp", "detour": "tor",
             "servers": servers, "connect_timeout": "15s", "tls_timeout": "25s", "auth": "SHA512",
+            # The TCP socket can stay open when the relay stops receiving packets.
+            "ping_interval": "10s", "ping_restart": "30s",
             "data_ciphers": ["AES-256-GCM"], "tls": {"certificate_path": str(ca), "client_certificate_path": str(client),
                                                      "client_key_path": str(client), "remote_certificate_tls": "server",
                                                      "version_min": "1.2"},
@@ -1116,11 +1118,35 @@ def run_sing_box(executable, config, relay=None):
         with TemporaryDirectory() as directory, ExitStack() as cleanup, ExitStack() as routes:
             path = Path(directory) / "config.json"
             relay_process = None
-            if relay is not None and not stopping:
+            relay_retry_at = 0
+            relay_retry_delay = 1
+
+            def maintain_relay():
+                nonlocal relay_process, relay_retry_at, relay_retry_delay
+                now = monotonic()
+                if relay_process is not None and relay_process.poll() is None:
+                    if now >= relay_retry_at:
+                        relay_retry_delay = 1
+                    return
+                if now < relay_retry_at:
+                    return
+                restarting = relay_process is not None
+                cleanup.close()
+                relay_process = None
+                if stopping:
+                    return
                 try:
                     relay_process = cleanup.enter_context(relay.run(executable, directory, group))
                 except OSError:
-                    print("Could not start the relay. Continuing with direct routing.", file=sys.stderr, flush=True)
+                    print("Could not start the relay. Retrying in the background.", file=sys.stderr, flush=True)
+                else:
+                    if restarting:
+                        print("Restarting the relay.", flush=True)
+                relay_retry_at = monotonic() + relay_retry_delay
+                relay_retry_delay = min(relay_retry_delay * 2, 30)
+
+            if relay is not None and not stopping:
+                maintain_relay()
             if stopping:
                 return 130
             path.write_text(json.dumps(config), encoding="utf-8")
@@ -1134,10 +1160,8 @@ def run_sing_box(executable, config, relay=None):
             with subprocess.Popen([executable, "run", "-c", str(path)], **group) as backend:
                 try:
                     while not stopping and backend.poll() is None:
-                        if relay_process is not None and relay_process.poll() is not None:
-                            cleanup.close()
-                            relay_process = None
-                            print("The relay stopped. Continuing with direct routing.", file=sys.stderr, flush=True)
+                        if relay is not None:
+                            maintain_relay()
                         if prune is not None:
                             prune()
                         sleep(0.2)

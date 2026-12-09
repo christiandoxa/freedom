@@ -1,6 +1,6 @@
 from argparse import ArgumentTypeError
 from base64 import b64encode
-from contextlib import closing, suppress
+from contextlib import closing, nullcontext, suppress
 import hashlib
 from http.client import HTTPConnection
 from ipaddress import ip_address, ip_network
@@ -34,6 +34,8 @@ class DependencyTests(unittest.TestCase):
         with TemporaryDirectory() as path:
             profile = freedom.riseup_profile(Path(path), gateways, b"test certificate bundle", 1080)
             self.assertEqual(profile["endpoints"][0]["servers"], [{"server": "1.1.1.1", "server_port": 80}])
+            self.assertEqual(profile["endpoints"][0]["ping_interval"], "10s")
+            self.assertEqual(profile["endpoints"][0]["ping_restart"], "30s")
             self.assertEqual(profile["route"]["final"], "riseup")
             self.assertEqual(profile["outbounds"][0]["server_port"], 1080)
 
@@ -96,6 +98,32 @@ class DependencyTests(unittest.TestCase):
             with relay.run("sing-box", directory, {}):
                 self.fail("The relay did not start.")
         stop.assert_called_once_with(bootstrap, 8)
+
+    def test_relay_restarts_without_restarting_the_tunnel(self):
+        elapsed = 0
+        attempts = []
+        backend = Mock(poll=lambda: None if elapsed < 7 else 0)
+        backend.wait.return_value = 0
+
+        def tick(_):
+            nonlocal elapsed
+            elapsed += 1
+
+        def start_relay(*_):
+            attempts.append(elapsed)
+            if len(attempts) == 2:
+                raise OSError("relay temporarily unavailable")
+            if len(attempts) == 1:
+                return nullcontext(Mock(poll=lambda: None if elapsed < 2 else 1))
+            return nullcontext(Mock(poll=lambda: 1 if len(attempts) == 3 else None))
+
+        relay = Mock(run=start_relay)
+        config = freedom.sing_box_config(proxy_only=True)
+        with patch("freedom.subprocess.Popen", return_value=nullcontext(backend)) as popen, \
+                patch("freedom.monotonic", side_effect=lambda: elapsed), patch("freedom.sleep", side_effect=tick):
+            self.assertEqual(freedom.run_sing_box("sing-box", config, relay), 0)
+        self.assertEqual(attempts, [0, 2, 3, 5])
+        popen.assert_called_once()
 
     def test_tls_modes_select_only_one_fragmentation_method(self):
         for mode, option in (("records", "tls_record_fragment"), ("packets", "tls_fragment"), ("direct", None)):
