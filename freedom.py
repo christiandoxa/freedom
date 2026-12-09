@@ -983,16 +983,20 @@ def riseup_profile(directory, gateways, credentials, socks_port):
     }
 
 
-def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group, stopping):
+def bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping):
     preferred = [line for line in bridges.get("obfs4", []) if line.split()[1].endswith((":443", ":80"))]
     alternatives = [line for kind in ("obfs4", "meek", "snowflake", "webtunnel") for line in bridges.get(kind, [])]
-    torrc = directory / "torrc"
-    log = directory / "tor.log"
-    for attempt, (candidates, timeout) in enumerate(((None, 18), (preferred, 85), (alternatives, 85))):
-        if stopping.is_set():
-            break
-        if candidates == []:
-            continue
+    attempts = iter((index, candidates, timeout) for index, (candidates, timeout) in
+                    enumerate(((None, 18), (preferred, 85), (alternatives, 85))) if candidates != [])
+    active = {}
+    next_attempt = next(attempts, None)
+    next_start = 0
+    winner = None
+
+    def launch(attempt, candidates, timeout):
+        torrc = directory / f"tor-{attempt}.conf"
+        log = directory / f"tor-{attempt}.log"
+        socks_port = loopback_port()
         command = [str(tor), "-f", str(torrc), "--DataDirectory", str(directory / f"tor-{attempt}"),
                    "--SocksPort", f"127.0.0.1:{socks_port}", "--Log", "notice stdout"]
         lines = ["ClientOnly 1"]
@@ -1004,16 +1008,28 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group, stopping
         with log.open("wb") as output:
             process = subprocess.Popen(command, cwd=tor.parent, env=tor_environment(tor),
                                        stdout=output, stderr=subprocess.STDOUT, **group)
-        ready = False
-        deadline = monotonic() + timeout
-        try:
-            while not stopping.is_set() and process.poll() is None and monotonic() < deadline:
-                if "Bootstrapped 100%" in log.read_text(encoding="utf-8", errors="replace"):
-                    ready = True
-                    return process
-                stopping.wait(0.4)
-        finally:
-            if not ready:
+        active[process] = (socks_port, log, monotonic() + timeout)
+
+    try:
+        while not stopping.is_set() and (next_attempt is not None or active):
+            for process, (port, log, deadline) in list(active.items()):
+                if process.poll() is None and monotonic() < deadline:
+                    if "Bootstrapped 100%" in log.read_text(encoding="utf-8", errors="replace"):
+                        winner = process
+                        return winner, port
+                    continue
+                stop_child(process, timeout=8)
+                del active[process]
+            if next_attempt is not None and (not active or monotonic() >= next_start):
+                attempt, candidates, timeout = next_attempt
+                launch(attempt, candidates, timeout)
+                next_attempt = next(attempts, None)
+                # Let a bridge start while the direct connection still has time to succeed.
+                next_start = monotonic() + (3 if attempt == 0 else timeout)
+            stopping.wait(0.4)
+    finally:
+        for process in active:
+            if process is not winner:
                 stop_child(process, timeout=8)
     raise RuntimeError("Tor could not connect using the built-in transports.")
 
@@ -1022,8 +1038,7 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group, stopping
 def provision_riseup(backend, tor, lyrebird, bridges, relay, group, stopping):
     with TemporaryDirectory(prefix="freedom-relay-") as scratch, ExitStack() as processes:
         directory = Path(scratch)
-        socks_port = loopback_port()
-        bootstrap = bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group, stopping)
+        bootstrap, socks_port = bootstrap_tor(tor, lyrebird, bridges, directory, group, stopping)
         processes.callback(stop_child, bootstrap, 8)
 
         port = loopback_port()

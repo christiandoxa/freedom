@@ -54,6 +54,37 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(profile["route"]["final"], "riseup")
             self.assertEqual(profile["outbounds"][0]["server_port"], 1080)
 
+    @patch("freedom.stop_child")
+    @patch("freedom.loopback_port", side_effect=[1080, 1081])
+    def test_bridge_can_finish_during_the_direct_bootstrap(self, _, stop_child):
+        elapsed = 0
+        started = []
+        direct = Mock(poll=lambda: None)
+        bridge = Mock(poll=lambda: None)
+
+        def launch(command, stdout, **_):
+            started.append(elapsed)
+            if len(started) == 1:
+                return direct
+            self.assertIn("127.0.0.1:1081", command)
+            stdout.write(b"Bootstrapped 100%")
+            stdout.flush()
+            return bridge
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with TemporaryDirectory() as directory, patch("freedom.monotonic", side_effect=lambda: elapsed), \
+                patch("freedom.subprocess.Popen", side_effect=launch):
+            stopping = Mock(is_set=lambda: False, wait=wait)
+            process, port = freedom.bootstrap_tor(Path("tor"), Path("lyrebird"),
+                                                  {"obfs4": ["obfs4 192.0.2.1:443"]}, Path(directory), {}, stopping)
+        self.assertEqual((process, port), (bridge, 1081))
+        self.assertEqual(started[0], 0)
+        self.assertLess(started[1], 18)
+        stop_child.assert_called_once_with(direct, timeout=8)
+
     def test_standalone_elevation_relaunches_the_executable(self):
         args = ["--relay-proxy", "https://proxy.example:443", "--tls-mode", "packets"]
         with patch.object(freedom.sys, "frozen", True, create=True), patch.dict(freedom.os.environ):
