@@ -929,20 +929,23 @@ def loopback_port():
 
 
 def request_riseup(port, secret, context, path):
-    connection = HTTPSConnection("127.0.0.1", port, context=context, timeout=22)
     authorization = b64encode(f"freedom:{secret}".encode()).decode()
-    try:
-        connection.set_tunnel("api.black.riseup.net", 4430, headers={"Proxy-Authorization": f"Basic {authorization}"})
-        connection.request("GET", f"/3/{path}", headers={"Connection": "close"})
-        response = connection.getresponse()
-        if response.status != 200:
-            raise RuntimeError(f"Riseup returned HTTP {response.status} for relay setup.")
-        data = response.read(512 * 1024 + 1)
-        if len(data) > 512 * 1024:
-            raise RuntimeError("The relay provider response exceeds the limit.")
-        return data
-    finally:
-        connection.close()
+    for provider_port in (443, 4430):
+        try:
+            with closing(HTTPSConnection("127.0.0.1", port, context=context, timeout=22)) as connection:
+                connection.set_tunnel("api.black.riseup.net", provider_port,
+                                      headers={"Proxy-Authorization": f"Basic {authorization}"})
+                connection.request("GET", f"/3/{path}", headers={"Connection": "close"})
+                response = connection.getresponse()
+                if response.status != 200:
+                    raise RuntimeError(f"Riseup returned HTTP {response.status} for relay setup.")
+                data = response.read(512 * 1024 + 1)
+                if len(data) > 512 * 1024:
+                    raise RuntimeError("The relay provider response exceeds the limit.")
+                return data
+        except (OSError, HTTPException, RuntimeError):
+            if provider_port == 4430:
+                raise
 
 
 def riseup_profile(directory, gateways, credentials, socks_port):

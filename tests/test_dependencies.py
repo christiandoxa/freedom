@@ -26,6 +26,20 @@ class DependencyTests(unittest.TestCase):
                 self.assertIn(target, name)
                 self.assertEqual(checksum, freedom.TOR_SHA256[target])
 
+    @patch("freedom.HTTPSConnection")
+    def test_relay_provider_tries_standard_https_before_the_alternate_port(self, connection):
+        primary = Mock()
+        primary.request.side_effect = ConnectionResetError()
+        alternate = Mock()
+        alternate.getresponse.return_value = Mock(status=200, read=Mock(return_value=b"{}"))
+        connection.side_effect = [primary, alternate]
+
+        context = SSLContext(PROTOCOL_TLS_CLIENT)
+        self.assertEqual(freedom.request_riseup(18443, "fixture", context, "config/eip-service.json"), b"{}")
+        self.assertEqual([conn.set_tunnel.call_args.args[1] for conn in (primary, alternate)], [443, 4430])
+        for conn in (primary, alternate):
+            conn.close.assert_called_once()
+
     @patch("freedom.SSLContext")
     def test_automatic_profile_uses_only_public_supported_gateways(self, _):
         capability = {"transport": [{"type": "openvpn", "protocols": ["tcp"], "ports": ["80"]}]}
