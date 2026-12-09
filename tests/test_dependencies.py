@@ -1,6 +1,6 @@
 from argparse import ArgumentTypeError
 from base64 import b64encode
-from contextlib import closing, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 import hashlib
 from http.client import HTTPConnection
 from ipaddress import ip_address, ip_network
@@ -9,6 +9,7 @@ import socket
 from ssl import MemoryBIO, PROTOCOL_TLS_CLIENT, SSLContext, SSLWantReadError, SSLCertVerificationError
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
@@ -71,7 +72,7 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual([rule for rule in rules if rule.get("outbound") == "relay"], [
             {"inbound": "adaptive-egress", "auth_user": "relay", "action": "route", "outbound": "relay"},
         ])
-        self.assertIn({"network": "tcp", "process_path": relay.bootstrap_bypass,
+        self.assertIn({"process_path": relay.bootstrap_bypass,
                        "action": "route", "outbound": "direct"}, rules)
         self.assertEqual(relay.config["inbounds"][0]["users"][0]["password"], relay.outbound["password"])
         self.assertNotIn("bootstrap_bypass", relay.config)
@@ -113,31 +114,41 @@ class DependencyTests(unittest.TestCase):
                 self.fail("The relay did not start.")
         stop.assert_called_once_with(bootstrap, 8)
 
-    def test_relay_restarts_without_restarting_the_tunnel(self):
-        elapsed = 0
-        attempts = []
-        backend = Mock(poll=lambda: None if elapsed < 7 else 0)
+    def test_relay_recovers_from_setup_and_transport_failures_without_restarting_the_tunnel(self):
+        starting = Event()
+        recovered = Event()
+        deadline = monotonic() + 8
+        backend = Mock(poll=lambda: 0 if recovered.is_set() or monotonic() >= deadline else None)
         backend.wait.return_value = 0
+        attempts = []
 
-        def tick(_):
-            nonlocal elapsed
-            elapsed += 1
-
-        def start_relay(*_):
-            attempts.append(elapsed)
-            if len(attempts) == 2:
-                raise OSError("relay temporarily unavailable")
+        @contextmanager
+        def prepare(*_):
+            attempts.append(starting.is_set())
             if len(attempts) == 1:
-                return nullcontext(Mock(poll=lambda: None if elapsed < 2 else 1))
-            return nullcontext(Mock(poll=lambda: 1 if len(attempts) == 3 else None))
+                raise OSError("relay temporarily unavailable")
+            transport = Mock(poll=lambda: 1) if len(attempts) == 2 else Mock(poll=lambda: None)
+            yield {"route": {}}, transport
 
-        relay = Mock(run=start_relay)
+        def poll_relay():
+            if len(attempts) == 3:
+                recovered.set()
+            return None
+
+        def start_backend(args, **_):
+            if Path(args[-1]).name == "config.json":
+                starting.set()
+                return nullcontext(backend)
+            return Mock(poll=poll_relay)
+
+        relay = freedom.Relay({"outbounds": [{"type": "direct"}]}, prepare)
         config = freedom.sing_box_config(proxy_only=True)
-        with patch("freedom.subprocess.Popen", return_value=nullcontext(backend)) as popen, \
-                patch("freedom.monotonic", side_effect=lambda: elapsed), patch("freedom.sleep", side_effect=tick):
+        with patch("freedom.subprocess.Popen", side_effect=start_backend) as popen, patch("freedom.stop_child"):
             self.assertEqual(freedom.run_sing_box("sing-box", config, relay), 0)
-        self.assertEqual(attempts, [0, 2, 3, 5])
-        popen.assert_called_once()
+        self.assertTrue(recovered.is_set())
+        self.assertEqual(attempts, [True, True, True])
+        self.assertEqual([Path(call.args[0][-1]).name for call in popen.call_args_list],
+                         ["config.json", "relay.json", "relay.json"])
 
     def test_tls_modes_select_only_one_fragmentation_method(self):
         for mode, option in (("records", "tls_record_fragment"), ("packets", "tls_fragment"), ("direct", None)):

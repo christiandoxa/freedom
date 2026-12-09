@@ -58,7 +58,7 @@ def main():
             tor = directory / "tor" / ("tor.exe" if windows else "tor")
             tor_dependency = patch.dict(app["main"].__globals__, ensure_tor=lambda: tor)
         with tor_dependency:
-            relay = cleanup.enter_context(app["built_in_relay"](executable))
+            relay = app["built_in_relay"](executable)
         relay_process = cleanup.enter_context(relay.run(executable, directory, group))
         adaptive = cleanup.enter_context(app["adaptive_tls_listener"](relay))
         listener, egress, secret = adaptive

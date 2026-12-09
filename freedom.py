@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -553,7 +553,7 @@ def sing_box_config(proxy_only, tls_mode="records", system_routes=(), *, relay=N
             {"inbound": "adaptive-egress", "action": "route", "outbound": "direct"},
         ])
         if relay is not None and relay.bootstrap_bypass:
-            rules.append({"network": "tcp", "process_path": relay.bootstrap_bypass, "action": "route", "outbound": "direct"})
+            rules.append({"process_path": relay.bootstrap_bypass, "action": "route", "outbound": "direct"})
         rules.extend([
             {"network": "tcp", "action": "sniff", "sniffer": ["tls"], "timeout": "120ms"},
             {"network": "tcp", "protocol": "tls", "action": "route", "outbound": "adaptive-tls"},
@@ -928,9 +928,11 @@ def loopback_port():
         return listener.getsockname()[1]
 
 
-def request_riseup(port, secret, context, path):
+def request_riseup(port, secret, context, path, stopping=None):
     authorization = b64encode(f"freedom:{secret}".encode()).decode()
     for provider_port in (443, 4430):
+        if stopping is not None and stopping.is_set():
+            raise RuntimeError("Relay setup was interrupted.")
         try:
             with closing(HTTPSConnection("127.0.0.1", port, context=context, timeout=22)) as connection:
                 connection.set_tunnel("api.black.riseup.net", provider_port,
@@ -966,7 +968,6 @@ def riseup_profile(directory, gateways, credentials, socks_port):
     context = SSLContext(PROTOCOL_TLS_CLIENT)
     context.load_cert_chain(str(client))
     return {
-        "ipv4_only": True,
         "outbounds": [{"type": "socks", "tag": "tor", "server": "127.0.0.1", "server_port": socks_port,
                        "version": "5", "network": "tcp"}],
         "endpoints": [{
@@ -982,12 +983,14 @@ def riseup_profile(directory, gateways, credentials, socks_port):
     }
 
 
-def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group):
+def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group, stopping):
     preferred = [line for line in bridges.get("obfs4", []) if line.split()[1].endswith((":443", ":80"))]
     alternatives = [line for kind in ("obfs4", "meek", "snowflake", "webtunnel") for line in bridges.get(kind, [])]
     torrc = directory / "torrc"
     log = directory / "tor.log"
     for attempt, (candidates, timeout) in enumerate(((None, 18), (preferred, 85), (alternatives, 85))):
+        if stopping.is_set():
+            break
         if candidates == []:
             continue
         command = [str(tor), "-f", str(torrc), "--DataDirectory", str(directory / f"tor-{attempt}"),
@@ -1004,11 +1007,11 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group):
         ready = False
         deadline = monotonic() + timeout
         try:
-            while process.poll() is None and monotonic() < deadline:
+            while not stopping.is_set() and process.poll() is None and monotonic() < deadline:
                 if "Bootstrapped 100%" in log.read_text(encoding="utf-8", errors="replace"):
                     ready = True
                     return process
-                sleep(0.4)
+                stopping.wait(0.4)
         finally:
             if not ready:
                 stop_child(process, timeout=8)
@@ -1016,19 +1019,11 @@ def bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group):
 
 
 @contextmanager
-def built_in_relay(backend):
-    print("Preparing the built-in relay through Riseup.", flush=True)
-    tor = ensure_tor()
-    transports = tor.parent / "pluggable_transports"
-    lyrebird = transports / ("lyrebird.exe" if sys.platform == "win32" else "lyrebird")
-    configuration = json.loads((transports / "pt_config.json").read_text(encoding="utf-8"))
-    if not configuration["bridges"] or not lyrebird.is_file():
-        raise RuntimeError("The verified Tor bundle is missing its default transport configuration.")
-    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
+def provision_riseup(backend, tor, lyrebird, bridges, relay, group, stopping):
     with TemporaryDirectory(prefix="freedom-relay-") as scratch, ExitStack() as processes:
         directory = Path(scratch)
         socks_port = loopback_port()
-        bootstrap = bootstrap_tor(tor, lyrebird, configuration["bridges"], directory, socks_port, group)
+        bootstrap = bootstrap_tor(tor, lyrebird, bridges, directory, socks_port, group, stopping)
         processes.callback(stop_child, bootstrap, 8)
 
         port = loopback_port()
@@ -1041,35 +1036,54 @@ def built_in_relay(backend):
         }), encoding="utf-8")
         proxy = subprocess.Popen([backend, "run", "-c", str(proxy_config)], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, **group)
+        relay.setup_proxy = proxy
         try:
             deadline = monotonic() + 8
             while True:
+                if stopping.is_set():
+                    raise RuntimeError("Relay setup was interrupted.")
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.3):
                         break
                 except OSError:
                     if proxy.poll() is not None or monotonic() >= deadline:
                         raise RuntimeError("The relay setup proxy did not start.") from None
-                    sleep(0.1)
+                    stopping.wait(0.1)
             context = SSLContext(PROTOCOL_TLS_CLIENT)
             context.load_verify_locations(cadata=RISEUP_CA)
-            gateways = json.loads(request_riseup(port, secret, context, "config/eip-service.json"))
-            credentials = request_riseup(port, secret, context, "cert")
+            gateways = json.loads(request_riseup(port, secret, context, "config/eip-service.json", stopping))
+            credentials = request_riseup(port, secret, context, "cert", stopping)
         finally:
+            relay.setup_proxy = None
             stop_child(proxy, timeout=8)
 
-        profile = riseup_profile(directory, gateways, credentials, socks_port)
-        profile["bootstrap_bypass"] = [str(tor), str(lyrebird)]
-        yield Relay(profile)
+        yield riseup_profile(directory, gateways, credentials, socks_port), bootstrap
+
+
+def built_in_relay(backend):
+    tor = ensure_tor()
+    transports = tor.parent / "pluggable_transports"
+    lyrebird = transports / ("lyrebird.exe" if sys.platform == "win32" else "lyrebird")
+    bridges = json.loads((transports / "pt_config.json").read_text(encoding="utf-8"))["bridges"]
+    if not bridges or not lyrebird.is_file():
+        raise RuntimeError("The verified Tor bundle is missing its default transport configuration.")
+
+    def prepare(relay, group, stopping):
+        return provision_riseup(backend, tor, lyrebird, bridges, relay, group, stopping)
+
+    return Relay({"ipv4_only": True, "bootstrap_bypass": [str(tor), str(lyrebird)]}, prepare)
 
 
 class Relay:
-    def __init__(self, profile):
+    def __init__(self, profile, prepare=None):
         self.config = dict(profile)
+        self.prepare = prepare
         self.bootstrap = self.config.pop("bootstrap", None)
         self.bootstrap_bypass = self.config.pop("bootstrap_bypass", [])
         self.ipv4_only = self.config.pop("ipv4_only", False)
         self.process = None
+        self.transport = None
+        self.setup_proxy = None
         port = loopback_port()
         secret = token_hex(24)
         self.config["inbounds"] = [{
@@ -1084,26 +1098,71 @@ class Relay:
         }
 
     @contextmanager
-    def run(self, executable, directory, group):
-        path = Path(directory) / "relay.json"
-        path.write_text(json.dumps(self.config), encoding="utf-8")
+    def run(self, executable, directory, group, stopping=None):
         options = dict(group, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with ExitStack() as children:
+            config = self.config
+            transport = None
+            if self.prepare is not None:
+                profile, transport = children.enter_context(self.prepare(self, group, stopping or Event()))
+                config = {**config, **profile, "route": {**config["route"], **profile["route"]}}
+            if stopping is not None and stopping.is_set():
+                raise RuntimeError("Relay setup was interrupted.")
+            path = Path(directory) / "relay.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
             if self.bootstrap is not None:
                 bootstrap = subprocess.Popen(self.bootstrap, **options)
                 children.callback(stop_child, bootstrap, 8)
             process = subprocess.Popen([executable, "run", "-c", str(path)], **options)
             children.callback(stop_child, process, 8)
+            self.transport = transport
             self.process = process
             try:
                 yield process
             finally:
                 self.process = None
+                self.transport = None
 
     @property
     def available(self):
         process = self.process
-        return process is not None and process.poll() is None
+        transport = self.transport
+        return (process is not None and process.poll() is None
+                and (transport is None or transport.poll() is None))
+
+    @contextmanager
+    def supervise(self, executable, directory, group):
+        stopping = Event()
+
+        def maintain():
+            delay = 1
+            while not stopping.is_set():
+                try:
+                    with self.run(executable, directory, group, stopping):
+                        ready_at = monotonic()
+                        if self.prepare is not None and self.available:
+                            print("Built-in relay is ready.", flush=True)
+                        while self.available and not stopping.wait(0.2):
+                            if monotonic() - ready_at >= delay:
+                                delay = 1
+                except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError) as error:
+                    if not stopping.is_set():
+                        print(f"Relay setup failed. Retrying in {delay}s. {error}", file=sys.stderr, flush=True)
+                stopping.wait(delay)
+                delay = min(delay * 2, 30)
+
+        worker = Thread(target=maintain)
+        worker.start()
+        try:
+            yield
+        finally:
+            stopping.set()
+            proxy = self.setup_proxy
+            if proxy is not None:
+                # Unblock an in-progress request before joining the provisioning thread.
+                with suppress(OSError):
+                    proxy.kill()
+            worker.join()
 
 
 def run_sing_box(executable, config, relay=None):
@@ -1118,38 +1177,8 @@ def run_sing_box(executable, config, relay=None):
     previous = {signum: signal.signal(signum, request_stop) for signum in signals}
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if windows else {"start_new_session": True}
     try:
-        with TemporaryDirectory() as directory, ExitStack() as cleanup, ExitStack() as routes:
+        with TemporaryDirectory() as directory, ExitStack() as background, ExitStack() as routes:
             path = Path(directory) / "config.json"
-            relay_process = None
-            relay_retry_at = 0
-            relay_retry_delay = 1
-
-            def maintain_relay():
-                nonlocal relay_process, relay_retry_at, relay_retry_delay
-                now = monotonic()
-                if relay_process is not None and relay_process.poll() is None:
-                    if now >= relay_retry_at:
-                        relay_retry_delay = 1
-                    return
-                if now < relay_retry_at:
-                    return
-                restarting = relay_process is not None
-                cleanup.close()
-                relay_process = None
-                if stopping:
-                    return
-                try:
-                    relay_process = cleanup.enter_context(relay.run(executable, directory, group))
-                except OSError:
-                    print("Could not start the relay. Retrying in the background.", file=sys.stderr, flush=True)
-                else:
-                    if restarting:
-                        print("Restarting the relay.", flush=True)
-                relay_retry_at = monotonic() + relay_retry_delay
-                relay_retry_delay = min(relay_retry_delay * 2, 30)
-
-            if relay is not None and not stopping:
-                maintain_relay()
             if stopping:
                 return 130
             path.write_text(json.dumps(config), encoding="utf-8")
@@ -1162,9 +1191,9 @@ def run_sing_box(executable, config, relay=None):
             print("Starting Freedom. Press Ctrl+C to stop.", flush=True)
             with subprocess.Popen([executable, "run", "-c", str(path)], **group) as backend:
                 try:
+                    if relay is not None:
+                        background.enter_context(relay.supervise(executable, directory, group))
                     while not stopping and backend.poll() is None:
-                        if relay is not None:
-                            maintain_relay()
                         if prune is not None:
                             prune()
                         sleep(0.2)
@@ -1217,7 +1246,7 @@ def run_native_redirect(relay_proxy=None, tls_mode="auto", relay_profile=None):
                     relay = Relay(settings)
                 else:
                     try:
-                        relay = resources.enter_context(built_in_relay(backend))
+                        relay = built_in_relay(backend)
                     except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError, tarfile.TarError) as error:
                         print(f"Built-in relay setup failed. Continuing with direct routing. {error}",
                               file=sys.stderr, flush=True)
