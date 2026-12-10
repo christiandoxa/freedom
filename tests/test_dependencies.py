@@ -253,6 +253,10 @@ class DependencyTests(unittest.TestCase):
         sniff = {"network": "udp", "port": 443, "action": "sniff", "sniffer": ["quic"]}
         reject = {"network": "udp", "port": 443, "protocol": "quic", "action": "reject", "no_drop": True}
         self.assertEqual(freedom.sing_box_config(proxy_only=False, tls_mode="direct")["route"]["rules"], [])
+        with freedom.adaptive_tls_listener() as listener:
+            rules = freedom.sing_box_config(False, tls_mode="auto", adaptive_tls=listener)["route"]["rules"]
+        self.assertNotIn(sniff, rules)
+        self.assertNotIn(reject, rules)
         for mode in ("records", "packets"):
             with self.subTest(mode=mode):
                 rules = freedom.sing_box_config(proxy_only=False, tls_mode=mode)["route"]["rules"]
@@ -299,7 +303,8 @@ class DependencyTests(unittest.TestCase):
                     worker.start()
                     return Mock(sock=upstream, close=upstream.close)
 
-                with patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), patch("freedom.sleep"), \
+                with patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                        patch("freedom.DIRECT_TLS_TIMEOUT", 0.3), patch("freedom.sleep"), \
                         freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret), \
                         closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
                     auth = b64encode(f"freedom:{secret}".encode()).decode()
@@ -317,6 +322,31 @@ class DependencyTests(unittest.TestCase):
                         expected_paths.extend((path, hello, b"") for path in ("fragmented", "relay"))
                     expected_paths.append((wanted, hello, client_data))
                     self.assertCountEqual(observed, expected_paths)
+
+    def test_slow_direct_tls_can_finish_before_backups_start(self):
+        hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+        response = b"direct response"
+        backup_started = Event()
+        upstream, origin = socket.socketpair()
+
+        def connect_egress(_handler, _host, _port, path, _timeout):
+            if path == "direct":
+                return Mock(sock=upstream, close=upstream.close)
+            backup_started.set()
+            raise ConnectionRefusedError
+
+        with upstream, origin, patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret), \
+                closing(HTTPConnection("127.0.0.1", port, timeout=4)) as client:
+            auth = b64encode(f"freedom:{secret}".encode()).decode()
+            client.set_tunnel("8.8.8.8", 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+            client.connect()
+            client.sock.sendall(hello)
+            origin.settimeout(2)
+            self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
+            self.assertFalse(backup_started.wait(1.8))
+            origin.sendall(response)
+            self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
 
     def test_pending_backup_dial_does_not_delay_ready_direct_tls(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
@@ -347,6 +377,7 @@ class DependencyTests(unittest.TestCase):
 
                 with direct, origin, backup, backup_peer, \
                         patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                        patch("freedom.DIRECT_TLS_TIMEOUT", 0.3), \
                         patch("freedom.relay_destination", side_effect=resolve), \
                         freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret), \
                         closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
@@ -367,10 +398,10 @@ class DependencyTests(unittest.TestCase):
                         backup_peer.settimeout(3)
                         self.assertEqual(backup_peer.recv(1), b"")
 
-    def test_ready_relay_does_not_wait_for_pending_direct_dials(self):
+    def test_ready_relay_does_not_wait_for_a_pending_fragmented_dial(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
         response = b"relay response"
-        release_direct = Event()
+        release_fragmented = Event()
         fragmented_started = Event()
         upstream, origin = socket.socketpair()
 
@@ -379,7 +410,7 @@ class DependencyTests(unittest.TestCase):
                 return Mock(sock=upstream, close=upstream.close)
             if path == "fragmented":
                 fragmented_started.set()
-            release_direct.wait(timeout=6)
+                release_fragmented.wait(timeout=6)
             raise ConnectionRefusedError
 
         with upstream, origin, patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
@@ -396,7 +427,7 @@ class DependencyTests(unittest.TestCase):
                 origin.sendall(response)
                 self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
             finally:
-                release_direct.set()
+                release_fragmented.set()
 
     def test_client_disconnect_stops_tls_failover(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"

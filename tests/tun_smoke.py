@@ -58,8 +58,8 @@ def wait_for_routes(process, baseline):
     raise AssertionError("Freedom did not establish the temporary IPv4 and IPv6 routes.")
 
 
-def verify_http(address, port, tls=None, host="localhost", expected=BODY):
-    tcp = socket.create_connection((address, port), timeout=5)
+def verify_http(address, port, tls=None, host="localhost", expected=BODY, timeout=5):
+    tcp = socket.create_connection((address, port), timeout=timeout)
     with tcp, (tls.wrap_socket(tcp, server_hostname=host) if tls else tcp) as connection:
         connection.sendall(f"GET /check HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
         response = http.client.HTTPResponse(connection)
@@ -157,7 +157,8 @@ def main():
                     verify_http(address, TLS_PORT, client_tls)
                     verify_udp(address, UDP_PORT)
                 for address in TEST_IPS:
-                    verify_http(address, WEB_PORT, client_tls, expected=RELAY_BODY)
+                    verify_http(address, WEB_PORT, client_tls, expected=RELAY_BODY,
+                                timeout=APP["DIRECT_TLS_TIMEOUT"] + 5)
                     verify_udp(address, WEB_PORT)
             finally:
                 if process.poll() is None:

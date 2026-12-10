@@ -69,6 +69,7 @@ RQIgAQj003fHNaIWVth97ldbW7RFHIlPBMOpzlnIAXGRGqsCIQDM0Jup2mwcolhm
 """
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
+DIRECT_TLS_TIMEOUT = 11
 LINUX_ROUTE_TABLE = 18443
 LINUX_ROUTE_RULE_PRIORITY = 18443
 LINUX_PRESERVE_PRIORITY = LINUX_ROUTE_RULE_PRIORITY - 1
@@ -559,7 +560,7 @@ def sing_box_config(proxy_only, tls_mode="records", system_routes=(), *, relay=N
             {"network": "tcp", "action": "sniff", "sniffer": ["tls"], "timeout": "120ms"},
             {"network": "tcp", "protocol": "tls", "action": "route", "outbound": "adaptive-tls"},
         ])
-    if not proxy_only and (fragment or adaptive_tls is not None):
+    if not proxy_only and fragment:
         # Give browsers a fast fallback to the TCP path.
         rules.extend([
             {"network": "udp", "port": 443, "action": "sniff", "sniffer": ["quic"]},
@@ -741,7 +742,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
         grace = 1.5
         relay = self.server.relay
         with ExitStack() as direct_dials, ExitStack() as relay_dial:
-            ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "direct", 11)))
+            ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "direct", DIRECT_TLS_TIMEOUT)))
             pending = {ready: take}
             relay_ready = relay_stream = None
 
@@ -758,7 +759,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         relay_ready = None
                         relay_dial.close()
 
-            selected, response = wait_until(monotonic() + grace)
+            selected, response = wait_until(monotonic() + DIRECT_TLS_TIMEOUT)
             if selected is not None:
                 return selected, response
             ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "fragmented", 3)))
@@ -846,7 +847,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 if replayable:
                     selected, response = self.select_tls_stream(target.hostname, hello, candidates, dial, start)
                 else:
-                    selected, response = start(dial(target.hostname, "direct", 11)), b""
+                    selected, response = start(dial(target.hostname, "direct", DIRECT_TLS_TIMEOUT)), b""
                 if selected is None:
                     return
                 for candidate in candidates:
