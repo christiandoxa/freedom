@@ -70,6 +70,7 @@ RQIgAQj003fHNaIWVth97ldbW7RFHIlPBMOpzlnIAXGRGqsCIQDM0Jup2mwcolhm
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
 DIRECT_TLS_TIMEOUT = 11
+SILENT_TLS_FALLBACK_DELAY = 2
 RELAY_HEALTH_INTERVAL = 5
 RELAY_RECOVERY_TIMEOUT = 60
 LINUX_ROUTE_TABLE = 18443
@@ -681,8 +682,10 @@ def pending_tls_dial(dial):
                     result.close()
 
 
-def first_response(streams, client, timeout, *, wait_when_empty=False, dial_ready=(), partial_timeout=None):
-    finish_by = deadline = monotonic() + timeout
+def first_response(streams, client, timeout, *, wait_when_empty=False, dial_ready=(), partial_timeout=None,
+                   first_byte_deadline=None):
+    finish_by = monotonic() + timeout
+    deadline = finish_by if first_byte_deadline is None else min(finish_by, first_byte_deadline)
     with DefaultSelector() as selector:
         selector.register(client, EVENT_READ)
         for stream in streams:
@@ -810,12 +813,13 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             pending = {ready: take}
             relay_ready = relay_stream = None
 
-            def wait_until(deadline, *, retry=False, partial_timeout=None):
+            def wait_until(deadline, *, retry=False, partial_timeout=None, first_byte_deadline=None):
                 nonlocal relay_ready, relay_stream
                 while True:
                     selected, response = first_response(candidates, self.connection, max(0, deadline - monotonic()),
                                                         wait_when_empty=retry, dial_ready=pending,
-                                                        partial_timeout=partial_timeout)
+                                                        partial_timeout=partial_timeout,
+                                                        first_byte_deadline=first_byte_deadline)
                     if selected not in pending:
                         return selected, response
                     stream = start(pending.pop(selected)())
@@ -824,15 +828,22 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         relay_ready = None
                         relay_dial.close()
 
-            selected, response = wait_until(monotonic() + DIRECT_TLS_TIMEOUT, partial_timeout=grace)
+            started = monotonic()
+            direct_deadline = started + DIRECT_TLS_TIMEOUT
+            selected, response = wait_until(direct_deadline, partial_timeout=grace,
+                                            first_byte_deadline=started + SILENT_TLS_FALLBACK_DELAY)
             if selected is not None:
                 return selected, response
+            relay_after = monotonic()
+            if (pending or candidates) and not any(candidates.values()):
+                # Start the same-route attempt early while preserving the direct budget before relay use.
+                relay_after = max(relay_after, direct_deadline)
             ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "fragmented", 3)))
             pending[ready] = take
-            same_route_deadline = monotonic() + 11
+            same_route_deadline = relay_after + DIRECT_TLS_TIMEOUT
 
             # Keep reading the direct streams while the backup dials and its DNS lookup run.
-            selected, response = wait_until(monotonic() + grace)
+            selected, response = wait_until(relay_after + grace)
             if selected is not None:
                 return selected, response
             excluded = self.server.excluded_routes

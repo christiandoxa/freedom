@@ -1,6 +1,6 @@
 # Freedom
 
-Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. Freedom gives ordinary TLS up to 11 seconds to respond. When a partial TLS response stops making progress, Freedom tries the next path after 1.5 seconds and keeps listening for the direct response. Freedom can retry a complete ClientHello with TLS record fragmentation, followed by a relay for a public destination. Freedom sends later client data once through the selected connection.
+Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. Freedom can retry a complete ClientHello with TLS record fragmentation after two seconds without a response or 1.5 seconds without progress on a partial response. Freedom keeps listening for the direct response and gives a silent direct attempt up to 11 seconds before trying a relay for a public destination. Freedom sends later client data once through the selected connection.
 
 Automatic and direct modes forward QUIC. In explicit `records` and `packets` modes, Freedom rejects QUIC on UDP port 443 so browsers can fall back to HTTPS over TCP.
 

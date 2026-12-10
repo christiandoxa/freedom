@@ -378,15 +378,17 @@ class DependencyTests(unittest.TestCase):
                     expected_paths.append((wanted, hello, client_data))
                     self.assertCountEqual(observed, expected_paths)
 
-    def test_slow_direct_tls_can_finish_before_backups_start(self):
+    def test_silent_direct_tls_starts_a_fragmented_attempt_and_can_still_win(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
         response = b"direct response"
         backup_started = Event()
+        paths = []
         upstream, origin = socket.socketpair()
 
         def connect_egress(_handler, _host, _port, path, _timeout):
             if path == "direct":
                 return Mock(sock=upstream, close=upstream.close)
+            paths.append(path)
             backup_started.set()
             raise ConnectionRefusedError
 
@@ -400,8 +402,10 @@ class DependencyTests(unittest.TestCase):
             origin.settimeout(2)
             self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
             self.assertFalse(backup_started.wait(1.8))
+            self.assertTrue(backup_started.wait(1.5))
             origin.sendall(response)
             self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
+            self.assertEqual(paths, ["fragmented"])
 
     def test_partial_tls_record_can_finish_or_lose_to_another_path(self):
         response = b"\x16\x03\x03\x00\x04\x02\x00\x00\x00"
