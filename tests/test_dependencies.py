@@ -514,6 +514,25 @@ class DependencyTests(unittest.TestCase):
             ["ip", "-4", "rule", "del", *rule_args],
         ])
 
+    def test_linux_egress_mark_keeps_existing_policy_and_rolls_back_on_conflict(self):
+        ipv4 = b'[{"priority":32766,"table":"254"}]'
+        conflict = b'[{"priority":32765,"fwmark":"0","fwmask":"0xffffffff","table":"91"}]'
+        for ipv6 in (ipv4, conflict):
+            with self.subTest(ipv6=ipv6), patch.object(freedom.sys, "platform", "linux"), \
+                    patch("freedom.shutil.which", return_value="ip"), \
+                    patch("freedom.subprocess.check_output", side_effect=[ipv4, ipv6]), \
+                    patch("freedom.subprocess.run", return_value=Mock(returncode=0)) as run:
+                config = freedom.sing_box_config(False)
+                with freedom.linux_system_egress(config) as result:
+                    self.assertEqual(result["route"]["auto_detect_interface"], ipv6 == conflict)
+                    self.assertEqual(result["route"].get("default_mark"),
+                                     freedom.LINUX_EGRESS_MARK if ipv6 == ipv4 else None)
+                self.assertTrue(config["route"]["auto_detect_interface"])
+                calls = [entry.args[0][1:4] for entry in run.call_args_list]
+                expected = [["-4", "rule", "add"], ["-6", "rule", "add"], ["-6", "rule", "del"],
+                            ["-4", "rule", "del"]] if ipv6 == ipv4 else [["-4", "rule", "add"], ["-4", "rule", "del"]]
+                self.assertEqual(calls, expected)
+
     def test_macos_route_prefixes_normalize_abbreviations_and_scoped_addresses(self):
         routes = ("Destination Gateway Flags Netif\ndefault 192.0.2.1 UG en0\n192.0.2 link#1 U en0\n"
                   "203.0.113/24 link#1 U en0\nfe80::%en0/64 link#1 U en0\n")

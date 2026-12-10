@@ -74,6 +74,8 @@ LINUX_ROUTE_TABLE = 18443
 LINUX_ROUTE_RULE_PRIORITY = 18443
 LINUX_PRESERVE_PRIORITY = LINUX_ROUTE_RULE_PRIORITY - 1
 LINUX_PRESERVE_PROTOCOL = "242"
+LINUX_EGRESS_PRIORITY = LINUX_PRESERVE_PRIORITY - 1
+LINUX_EGRESS_MARK = 0x4652444D
 LOCAL_NETWORKS = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
@@ -465,6 +467,54 @@ def preserve_linux_tcp(inbound):
     finally:
         for flow, (_, target) in active.items():
             change(flow[0].version, "del", flow, target)
+
+
+@contextmanager
+def linux_system_egress(config):
+    ip = shutil.which("ip", path=SYSTEM_PATH)
+    if ip is None or not config["route"]["auto_detect_interface"]:
+        yield config
+        return
+
+    # sing-box's Linux TUN policy chain ends with this no-op rule.
+    target = config["inbounds"][0]["iproute2_rule_index"] + 10
+    mark = hex(LINUX_EGRESS_MARK)
+    args = ["pref", str(LINUX_EGRESS_PRIORITY), "protocol", LINUX_PRESERVE_PROTOCOL,
+            "iif", "lo", "fwmark", mark, "goto", str(target)]
+
+    def change(family, action):
+        with suppress(OSError, subprocess.SubprocessError):
+            return subprocess.run([ip, family, "rule", action, *args], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=2).returncode == 0
+        return False
+
+    with ExitStack() as rules:
+        try:
+            for version in sorted({ip_network(address, strict=False).version for address in config["inbounds"][0]["address"]}):
+                family = f"-{version}"
+                existing = json.loads(subprocess.check_output([ip, family, "-N", "-j", "rule", "show"], timeout=2))
+                owned = {"priority": LINUX_EGRESS_PRIORITY, "protocol": LINUX_PRESERVE_PROTOCOL,
+                         "src": "all", "iif": "lo", "fwmark": mark, "goto": target}
+                for rule in existing:
+                    rule.pop("unresolved", None)
+                    if rule == owned:
+                        continue
+                    if rule.get("priority") == LINUX_EGRESS_PRIORITY:
+                        raise ValueError("Routing priority is in use.")
+                    if "fwmark" in rule:
+                        mask = int(rule.get("fwmask", "0xffffffff"), 0)
+                        match = int(rule["fwmark"], 0) & mask
+                        if (match == 0) != (match == (LINUX_EGRESS_MARK & mask)):
+                            raise ValueError("Routing mark would change an existing policy.")
+                if owned not in existing and not change(family, "add"):
+                    raise OSError("Could not install the routing rule.")
+                rules.callback(change, family, "del")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            rules.close()
+        else:
+            config = {**config, "route": {**config["route"], "auto_detect_interface": False,
+                                         "default_mark": LINUX_EGRESS_MARK}}
+        yield config
 
 
 def parse_relay_proxy(value):
@@ -1267,13 +1317,14 @@ def run_sing_box(executable, config, relay=None):
             path = Path(directory) / "config.json"
             if stopping:
                 return 130
-            path.write_text(json.dumps(config), encoding="utf-8")
             inbound = config["inbounds"][0]
             prune = None
             if sys.platform == "linux" and inbound["type"] == "tun":
                 prune = routes.enter_context(preserve_linux_tcp(inbound))
+                config = routes.enter_context(linux_system_egress(config))
             if stopping:
                 return 130
+            path.write_text(json.dumps(config), encoding="utf-8")
             print("Starting Freedom. Press Ctrl+C to stop.", flush=True)
             with subprocess.Popen([executable, "run", "-c", str(path)], **group) as backend:
                 try:

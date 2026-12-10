@@ -94,8 +94,10 @@ def verify_udp(address, port):
 
 
 def main():
-    if sys.platform == "linux":
+    linux = sys.platform == "linux"
+    if linux:
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+        rules_before = [subprocess.check_output(["ip", "-j", family, "rule", "show"]) for family in ("-4", "-6")]
     executable = os.environ["FREEDOM_TEST_BACKEND"]
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
     with TemporaryDirectory() as directory:
@@ -124,7 +126,7 @@ def main():
 
             # Limit the routed destinations to test networks on the hosted runner.
             config["inbounds"][0]["route_address"] = TEST_ROUTES + BYPASS_ROUTES
-            config["route"]["auto_detect_interface"] = False
+            config["route"]["auto_detect_interface"] = linux
             origins = [("tcp", HTTP_PORT, http_port), ("tcp", TLS_PORT, tls_port),
                        ("udp", UDP_PORT, udp_port), ("udp", WEB_PORT, udp_port)]
             config["route"]["rules"][:0] = [
@@ -152,6 +154,10 @@ def main():
                 wait_for_routes(process, baseline)
                 bypass_during = [route_device(ip, prefix) for ip, prefix in zip(BYPASS_IPS, BYPASS_ROUTES)]
                 assert bypass_during == bypass_before, "Freedom redirected a private or preserved route."
+                if linux:
+                    for family in ("-4", "-6"):
+                        rules = json.loads(subprocess.check_output(["ip", "-j", family, "rule", "show"]))
+                        assert any(rule.get("fwmark") == hex(APP["LINUX_EGRESS_MARK"]) for rule in rules)
                 for address in TEST_IPS:
                     verify_http(address, HTTP_PORT)
                     verify_http(address, TLS_PORT, client_tls)
@@ -165,6 +171,8 @@ def main():
                     process.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
                 assert process.wait(timeout=20) == 0, "The tunnel backend failed during shutdown."
             assert route_devices() == baseline, "Freedom left a test route behind."
+            if linux:
+                assert [subprocess.check_output(["ip", "-j", family, "rule", "show"]) for family in ("-4", "-6")] == rules_before
     print("IPv4 and IPv6 forwarding, TLS relay fallback, system route bypass, and route restoration passed.")
 
 
