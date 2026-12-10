@@ -70,6 +70,8 @@ RQIgAQj003fHNaIWVth97ldbW7RFHIlPBMOpzlnIAXGRGqsCIQDM0Jup2mwcolhm
 DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
 DIRECT_TLS_TIMEOUT = 11
+RELAY_HEALTH_INTERVAL = 5
+RELAY_RECOVERY_TIMEOUT = 60
 LINUX_ROUTE_TABLE = 18443
 LINUX_ROUTE_RULE_PRIORITY = 18443
 LINUX_PRESERVE_PRIORITY = LINUX_ROUTE_RULE_PRIORITY - 1
@@ -679,8 +681,8 @@ def pending_tls_dial(dial):
                     result.close()
 
 
-def first_response(streams, client, timeout, *, wait_when_empty=False, dial_ready=()):
-    deadline = monotonic() + timeout
+def first_response(streams, client, timeout, *, wait_when_empty=False, dial_ready=(), partial_timeout=None):
+    finish_by = deadline = monotonic() + timeout
     with DefaultSelector() as selector:
         selector.register(client, EVENT_READ)
         for stream in streams:
@@ -706,10 +708,21 @@ def first_response(streams, client, timeout, *, wait_when_empty=False, dial_read
                 except OSError:
                     data = b""
                 if data:
-                    return stream, data
+                    response = streams[stream]
+                    response.extend(data)
+                    if response[0] in (0x15, 0x16) and response[1:2] in (b"", b"\x03"):
+                        # A split TLS record does not establish a usable path yet.
+                        record_end = 5
+                        if len(response) >= 5:
+                            record_end += int.from_bytes(response[3:5], "big")
+                        if len(response) < record_end <= 5 + 16384:
+                            if partial_timeout is not None:
+                                deadline = min(finish_by, monotonic() + partial_timeout)
+                            continue
+                    return stream, bytes(response)
                 selector.unregister(stream)
                 stream.close()
-                streams.remove(stream)
+                del streams[stream]
     if wait_when_empty:
         sleep(max(0, deadline - monotonic()))
     return None, b""
@@ -797,11 +810,12 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             pending = {ready: take}
             relay_ready = relay_stream = None
 
-            def wait_until(deadline, *, retry=False):
+            def wait_until(deadline, *, retry=False, partial_timeout=None):
                 nonlocal relay_ready, relay_stream
                 while True:
                     selected, response = first_response(candidates, self.connection, max(0, deadline - monotonic()),
-                                                        wait_when_empty=retry, dial_ready=pending)
+                                                        wait_when_empty=retry, dial_ready=pending,
+                                                        partial_timeout=partial_timeout)
                     if selected not in pending:
                         return selected, response
                     stream = start(pending.pop(selected)())
@@ -810,7 +824,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         relay_ready = None
                         relay_dial.close()
 
-            selected, response = wait_until(monotonic() + DIRECT_TLS_TIMEOUT)
+            selected, response = wait_until(monotonic() + DIRECT_TLS_TIMEOUT, partial_timeout=grace)
             if selected is not None:
                 return selected, response
             ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "fragmented", 3)))
@@ -877,7 +891,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 hello, replayable = read_tls_start(self.connection)
                 if not hello:
                     return
-                candidates = []
+                candidates = {}
 
                 def dial(host, path, timeout):
                     with suppress(OSError, HTTPException):
@@ -892,7 +906,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                     except OSError:
                         upstream.close()
                     else:
-                        candidates.append(upstream.sock)
+                        candidates[upstream.sock] = bytearray()
                         return upstream.sock
 
                 if replayable:
@@ -1195,6 +1209,8 @@ class Relay:
         self.process = None
         self.transport = None
         self.setup_proxy = None
+        self.openvpn_api = None
+        self.openvpn_ready = True
         port = loopback_port()
         secret = token_hex(24)
         self.config["inbounds"] = [{
@@ -1235,6 +1251,8 @@ class Relay:
             children.callback(stop_child, process, 8)
             if api_env is not None:
                 self.wait_for_openvpn(executable, process, transport, api_env, stopping)
+            self.openvpn_api = api_env
+            self.openvpn_ready = True
             self.transport = transport
             self.process = process
             try:
@@ -1242,29 +1260,38 @@ class Relay:
             finally:
                 self.process = None
                 self.transport = None
+                self.openvpn_api = None
 
     @staticmethod
-    def wait_for_openvpn(executable, process, transport, api_env, stopping):
+    def openvpn_connected(executable, api_env):
+        with suppress(subprocess.TimeoutExpired):
+            status = subprocess.run([executable, "api", "openvpn", "status"], env=api_env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    encoding="utf-8", errors="replace", timeout=2)
+            return status.returncode == 0 and any(line.split() == ["State:", "connected"]
+                                                  for line in status.stdout.splitlines())
+        return False
+
+    def wait_for_openvpn(self, executable, process, transport, api_env, stopping):
         deadline = monotonic() + 90
         while (not stopping.is_set() and process.poll() is None
                and (transport is None or transport.poll() is None)):
-            with suppress(subprocess.TimeoutExpired):
-                status = subprocess.run([executable, "api", "openvpn", "status"], env=api_env,
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        encoding="utf-8", errors="replace", timeout=2)
-                if status.returncode == 0 and any(line.split() == ["State:", "connected"]
-                                                  for line in status.stdout.splitlines()):
-                    return
+            if self.openvpn_connected(executable, api_env):
+                return
             if monotonic() >= deadline or stopping.wait(0.5):
                 break
         raise RuntimeError("The relay tunnel did not connect.")
 
     @property
-    def available(self):
+    def running(self):
         process = self.process
         transport = self.transport
         return (process is not None and process.poll() is None
                 and (transport is None or transport.poll() is None))
+
+    @property
+    def available(self):
+        return self.running and self.openvpn_ready
 
     @contextmanager
     def supervise(self, executable, directory, group):
@@ -1276,14 +1303,24 @@ class Relay:
                 try:
                     with self.run(executable, directory, group, stopping):
                         ready_at = monotonic()
+                        next_status = ready_at + RELAY_HEALTH_INTERVAL
+                        recover_by = ready_at + RELAY_RECOVERY_TIMEOUT
                         if self.prepare is not None and self.available:
                             print("Built-in relay is ready.", flush=True)
-                        while self.available and not stopping.wait(0.2):
-                            if monotonic() - ready_at >= delay:
+                        while self.running and not stopping.wait(0.2):
+                            now = monotonic()
+                            if self.openvpn_api is not None and now >= next_status:
+                                self.openvpn_ready = self.openvpn_connected(executable, self.openvpn_api)
+                                next_status = now + RELAY_HEALTH_INTERVAL
+                                if self.openvpn_ready:
+                                    recover_by = now + RELAY_RECOVERY_TIMEOUT
+                                elif now >= recover_by:
+                                    raise RuntimeError("The relay tunnel stayed disconnected.")
+                            if now - ready_at >= delay:
                                 delay = 1
                 except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError) as error:
                     if not stopping.is_set():
-                        print(f"Relay setup failed. Retrying in {delay}s. {error}", file=sys.stderr, flush=True)
+                        print(f"Relay unavailable. Retrying in {delay}s. {error}", file=sys.stderr, flush=True)
                 stopping.wait(delay)
                 delay = min(delay * 2, 30)
 

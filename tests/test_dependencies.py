@@ -9,7 +9,7 @@ import socket
 from ssl import MemoryBIO, PROTOCOL_TLS_CLIENT, SSLContext, SSLWantReadError, SSLCertVerificationError
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
@@ -227,6 +227,40 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(relay.available)
         self.assertEqual(command.call_count, 2)
 
+    @patch("freedom.stop_child")
+    @patch("freedom.subprocess.Popen", return_value=Mock(poll=lambda: None))
+    @patch("freedom.subprocess.run")
+    def test_running_openvpn_relay_is_available_only_while_connected(self, command, popen, _stop):
+        @contextmanager
+        def prepare(*_):
+            yield {"route": {}, "endpoints": [{"type": "openvpn-client"}]}, None
+
+        connected = Event()
+        connected.set()
+        command.side_effect = lambda *_, **__: Mock(
+            returncode=0, stdout=f"State: {'connected' if connected.is_set() or popen.call_count > 1 else 'reconnecting'}\n"
+        )
+        relay = freedom.Relay({}, prepare)
+
+        def expect(available):
+            deadline = monotonic() + 4
+            while relay.available != available and monotonic() < deadline:
+                sleep(0.01)
+            self.assertEqual(relay.available, available)
+
+        with patch("freedom.RELAY_HEALTH_INTERVAL", 0.05), patch("freedom.RELAY_RECOVERY_TIMEOUT", 0.6), \
+                TemporaryDirectory() as directory, relay.supervise("sing-box", directory, {}):
+            expect(True)
+            connected.clear()
+            expect(False)
+            connected.set()
+            expect(True)
+            popen.assert_called_once()
+            connected.clear()
+            expect(False)
+            expect(True)
+            self.assertEqual(popen.call_count, 2)
+
     def test_relay_recovers_from_setup_and_transport_failures_without_restarting_the_tunnel(self):
         starting = Event()
         recovered = Event()
@@ -368,6 +402,29 @@ class DependencyTests(unittest.TestCase):
             self.assertFalse(backup_started.wait(1.8))
             origin.sendall(response)
             self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
+
+    def test_partial_tls_record_can_finish_or_lose_to_another_path(self):
+        response = b"\x16\x03\x03\x00\x04\x02\x00\x00\x00"
+        for stalled in (False, True):
+            with self.subTest(stalled=stalled):
+                direct, origin = socket.socketpair()
+                backup, alternate = socket.socketpair()
+                client, peer = socket.socketpair()
+                with client, peer, direct, origin, backup, alternate:
+                    streams = {direct: bytearray(), backup: bytearray()}
+                    origin.sendall(response[:2])
+                    started = monotonic()
+                    self.assertEqual(freedom.first_response(streams, client, 2, partial_timeout=0.05), (None, b""))
+                    self.assertLess(monotonic() - started, 1)
+                    origin.sendall(response[2:6])
+                    self.assertEqual(freedom.first_response(streams, client, 0.05), (None, b""))
+                    if stalled:
+                        alternate.sendall(response)
+                    else:
+                        origin.sendall(response[6:])
+                    winner, payload = freedom.first_response(streams, client, 1)
+                    self.assertIs(winner, backup if stalled else direct)
+                    self.assertEqual(payload, response)
 
     def test_pending_backup_dial_does_not_delay_ready_direct_tls(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"

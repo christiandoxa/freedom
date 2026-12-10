@@ -1,6 +1,6 @@
 # Freedom
 
-Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. Freedom gives ordinary TLS up to 11 seconds to respond. If the direct attempt fails or times out, Freedom can retry a complete ClientHello with TLS record fragmentation, followed by a relay for a public destination. A pending direct attempt can still win while the relay connects. Freedom sends later client data once through the selected connection.
+Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. Freedom gives ordinary TLS up to 11 seconds to respond. When a partial TLS response stops making progress, Freedom tries the next path after 1.5 seconds and keeps listening for the direct response. Freedom can retry a complete ClientHello with TLS record fragmentation, followed by a relay for a public destination. Freedom sends later client data once through the selected connection.
 
 Automatic and direct modes forward QUIC. In explicit `records` and `packets` modes, Freedom rejects QUIC on UDP port 443 so browsers can fall back to HTTPS over TCP.
 
@@ -52,7 +52,7 @@ Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at 
 
 ## Automatic relay
 
-On Linux, macOS, and Windows, Freedom prepares a temporary relay profile with the [Tor Expert Bundle](https://www.torproject.org/download/tor/) and [RiseupVPN](https://riseup.net/vpn) when no local profile is available. Relay use depends on the outcome of each TLS handshake. The relay can see the destination of a connection. The client still verifies the server certificate end to end. Freedom continues to try both direct TLS modes if relay setup fails.
+On Linux, macOS, and Windows, Freedom prepares a temporary relay profile with the [Tor Expert Bundle](https://www.torproject.org/download/tor/) and [RiseupVPN](https://riseup.net/vpn) when no local profile is available. Relay use depends on the outcome of each TLS handshake. The relay can see the destination of a connection. The client still verifies the server certificate end to end. Freedom continues to try both direct TLS modes while the relay reconnects. After about one minute without a connected relay, Freedom restarts it in the background.
 
 The built-in relay connects over IPv4. If the original destination uses public IPv6, Freedom can resolve the hostname from the ClientHello through the system resolver and use a public IPv4 address for that name. Existing private and specific system routes remain excluded.
 
