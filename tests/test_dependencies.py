@@ -549,6 +549,23 @@ class DependencyTests(unittest.TestCase):
         with patch.object(freedom.sys, "platform", "linux"), patch("freedom.subprocess.check_output", side_effect=routes):
             self.assertEqual(freedom.existing_route_prefixes(), ["2001:db8:a::/64", "203.0.113.0/24"])
 
+    def test_configured_direct_hosts_resolve_to_native_route_exclusions(self):
+        records = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.89", 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::89", 0, 0, 0)),
+        ]
+        with TemporaryDirectory() as directory:
+            config_file = Path(directory) / "direct-hosts"
+            config_file.write_text("# Local hosts\nservice.example # keep native\nservice.example\n", encoding="utf-8")
+            with patch("freedom.default_config_path", return_value=config_file) as path, \
+                    patch("freedom.socket.getaddrinfo", return_value=records) as resolve:
+                prefixes = freedom.read_direct_routes()
+        path.assert_called_once_with("direct-hosts")
+        resolve.assert_called_once_with("service.example", None, type=socket.SOCK_STREAM)
+        self.assertEqual(prefixes, {"198.51.100.89/32", "2001:db8::89/128"})
+        inbound = freedom.sing_box_config(False, system_routes=prefixes)["inbounds"][0]
+        self.assertTrue(prefixes.issubset(inbound["route_exclude_address"]))
+
     def test_linux_preserves_only_established_tcp_flows_and_drops_reused_tuples(self):
         snapshot = ("0 0 192.0.2.2:49821 198.51.100.9:443 uid:1000 ino:1 sk:11\n"
                     "0 0 192.0.2.2:49822 10.0.0.9:443 uid:1000 ino:2 sk:12\n")

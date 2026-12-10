@@ -56,6 +56,8 @@ On Linux, macOS, and Windows, Freedom prepares a temporary relay profile with th
 
 The built-in relay connects over IPv4. If the original destination uses public IPv6, Freedom can resolve the hostname from the ClientHello through the system resolver and use a public IPv4 address for that name. Existing private and specific system routes remain excluded.
 
+To keep selected hosts on the system route in TUN mode, list one hostname or IP address per line in `/etc/freedom/direct-hosts` on Linux or macOS or `%ProgramFiles%\Freedom\direct-hosts` on Windows. Protect the file and its directory with administrator-only write permissions. Freedom resolves the list at startup and keeps traffic to those addresses on the system route.
+
 For a custom relay, supply a trusted [sing-box JSON profile](https://sing-box.sagernet.org/configuration/) with an outbound or endpoint and set `route.final` to its tag. Freedom provides an authenticated loopback SOCKS listener and runs the profile with administrator privileges. Use absolute paths for any files the profile needs.
 
 Place the profile at `/etc/freedom/relay.json` on Linux or macOS, with the file and directories writable only by root. On Windows, use `%ProgramFiles%\Freedom\relay.json` in an administrator-protected directory. Use `--relay-profile FILE` to select a profile for one run. Rename an existing custom relay profile to `relay.json` to use the new default path.

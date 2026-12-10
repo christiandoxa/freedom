@@ -971,23 +971,50 @@ def adaptive_tls_listener(relay=None, system_routes=()):
             thread.join()
 
 
-def read_relay_profile(profile=None):
-    if profile is None:
-        directory = Path(os.environ["ProgramFiles"]) / "Freedom" if sys.platform == "win32" else Path("/etc/freedom")
-        path = directory / "relay.json"
-    else:
-        path = profile
+def default_config_path(name):
+    directory = Path(os.environ["ProgramFiles"]) / "Freedom" if sys.platform == "win32" else Path("/etc/freedom")
     try:
-        path = path.resolve(strict=True)
+        path = (directory / name).resolve(strict=True)
     except FileNotFoundError:
-        if profile is None:
-            return None
-        raise RuntimeError("Relay profile was not found.") from None
-    if profile is None and sys.platform != "win32":
+        return None
+    if sys.platform != "win32":
         for item in (path, *path.parents):
             info = item.stat()
             if info.st_uid != 0 or info.st_mode & 0o022:
-                raise RuntimeError("The default relay profile and its directories must be writable only by root.")
+                raise RuntimeError(f"{name} and its directories must be writable only by root.")
+    return path
+
+
+def read_direct_routes():
+    path = default_config_path("direct-hosts")
+    if path is None:
+        return set()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise RuntimeError("Could not read the direct-hosts file.") from error
+    hosts = {line.partition("#")[0].strip() for line in lines}
+    prefixes = set()
+    for host in sorted(hosts - {""}):
+        try:
+            addresses = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except socket.gaierror as error:
+            raise RuntimeError(f"Could not resolve direct host {host!r}.") from error
+        for _, _, _, _, address in addresses:
+            prefixes.add(str(ip_network(address[0].split("%", 1)[0])))
+    return prefixes
+
+
+def read_relay_profile(profile=None):
+    if profile is None:
+        path = default_config_path("relay.json")
+        if path is None:
+            return None
+    else:
+        try:
+            path = profile.resolve(strict=True)
+        except FileNotFoundError:
+            raise RuntimeError("Relay profile was not found.") from None
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1415,6 +1442,7 @@ def run_native_redirect(relay_proxy=None, tls_mode="auto", relay_profile=None):
     backend = ensure_sing_box(privileged=True)
     with route_lock(), ExitStack() as resources:
         routes = existing_route_prefixes()
+        system_routes = sorted(set(routes or ()).union(read_direct_routes()))
         relay = adaptive = None
         if tls_mode == "auto" and routes is not None:
             if relay_proxy is not None:
@@ -1436,8 +1464,8 @@ def run_native_redirect(relay_proxy=None, tls_mode="auto", relay_profile=None):
                         print(f"Built-in relay setup failed. Continuing with direct routing. {error}",
                               file=sys.stderr, flush=True)
         if tls_mode == "auto":
-            adaptive = resources.enter_context(adaptive_tls_listener(relay, routes or ()))
-        config = sing_box_config(False, tls_mode, routes or (), relay=relay, ipv6=has_ipv6_route(), adaptive_tls=adaptive)
+            adaptive = resources.enter_context(adaptive_tls_listener(relay, system_routes))
+        config = sing_box_config(False, tls_mode, system_routes, relay=relay, ipv6=has_ipv6_route(), adaptive_tls=adaptive)
         return run_sing_box(backend, config, relay)
 
 
