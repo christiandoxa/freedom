@@ -614,6 +614,7 @@ def pending_tls_dial(dial):
     def take():
         nonlocal result
         with lock:
+            ready.close()
             upstream, result = result, None
             return upstream
 
@@ -870,6 +871,16 @@ class TLSFallbackServer(ThreadingHTTPServer):
 
 @contextmanager
 def adaptive_tls_listener(relay=None, system_routes=()):
+    if os.name == "posix":
+        import resource
+
+        # Pending handshakes use additional descriptors beyond the client and upstream sockets.
+        with suppress(OSError, ValueError):
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            target = 8192 if hard == resource.RLIM_INFINITY else min(hard, 8192)
+            if soft != resource.RLIM_INFINITY and soft < target:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
     with TLSFallbackServer(("127.0.0.1", 0), TLSFallbackHandler) as server:
         server.egress_port = loopback_port()
         server.secret = token_hex(24)

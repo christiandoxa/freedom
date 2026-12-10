@@ -128,6 +128,27 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(freedom.elevation_command(*args), [freedom.sys.executable, *args])
             self.assertEqual(freedom.os.environ["PYINSTALLER_RESET_ENVIRONMENT"], "1")
 
+    @unittest.skipUnless(freedom.os.name == "posix", "Requires POSIX descriptor limits")
+    def test_tls_listener_raises_the_soft_descriptor_limit(self):
+        import resource
+
+        for soft, hard, target in ((1024, 4096, 4096), (1024, resource.RLIM_INFINITY, 8192), (16384, 32768, None)):
+            with self.subTest(soft=soft, hard=hard), patch.object(resource, "getrlimit", return_value=(soft, hard)), \
+                    patch.object(resource, "setrlimit") as set_limit, freedom.adaptive_tls_listener():
+                if target is None:
+                    set_limit.assert_not_called()
+                else:
+                    set_limit.assert_called_once_with(resource.RLIMIT_NOFILE, (target, hard))
+
+    def test_consuming_a_dial_result_closes_its_notification_socket(self):
+        upstream = Mock()
+        with freedom.pending_tls_dial(lambda: upstream) as (ready, take):
+            with freedom.DefaultSelector() as selector:
+                selector.register(ready, freedom.EVENT_READ)
+                self.assertTrue(selector.select(timeout=2))
+            self.assertIs(take(), upstream)
+            self.assertEqual(ready.fileno(), -1)
+
     def test_relay_is_only_selected_by_the_authenticated_fallback(self):
         relay = freedom.Relay({
             "outbounds": [{"type": "direct"}],
