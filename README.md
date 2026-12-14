@@ -34,9 +34,17 @@ The default mode requests administrator privileges and runs in the foreground. P
 
 Freedom keeps private, shared, link-local, and local multicast destinations on the system route. It also preserves specific routes present when it starts, including routes installed by a VPN. Existing DNS settings remain in use. Restart Freedom after connecting a VPN that adds new routes. [sing-box TUN documentation](https://sing-box.sagernet.org/configuration/inbound/tun/)
 
-On Linux, Freedom uses per-connection routing rules to keep established TCP sockets on the system path as the tunnel starts. It drops each rule when its socket closes. New outbound connections follow the kernel's routing policy when the routing mark is available. Connections opened through the TUN can reconnect after Freedom stops.
+### Automatic direct routes
 
-Run Freedom without options to choose the TLS route automatically. Use `--tls-mode records` or `--tls-mode packets` to force fragmentation, or `--tls-mode direct` to forward TLS intact. Proxy-only mode defaults to TLS record fragmentation. [sing-box TLS fragmentation](https://sing-box.sagernet.org/configuration/route/rule_action/#tls_fragment)
+Run Freedom without options. No host list is required. Freedom uses local connection metadata and keeps learned routes only for the current run. It does not send extra requests to test destinations.
+
+On Linux, Freedom keeps established TCP sockets on the system path as the tunnel starts. With `ip` and `ss` available, it also learns from recent two-way traffic on public TCP connections. For a new TLS destination, Freedom waits for an intact direct handshake and traffic in both directions. Matching new connections from the same user to the same IP and TCP port can then use the system route. Existing tunnel sessions stay in the tunnel. After two minutes without received data, or once the last matching socket closes, a brief reconnect window ends and new connections return to automatic selection. New outbound connections follow the kernel's routing policy when the routing mark is available.
+
+On macOS and Windows, Freedom checks for repeated established TCP connections to the same service at startup. macOS also checks transferred bytes. Windows requires the same owning process. These exclusions cover the entire IP address for the current run. Restart Freedom to refresh them after a network change.
+
+Different sites can share an IP address and port. A native route can therefore affect other sites on the same endpoint. Connections opened through the TUN can reconnect after Freedom stops.
+
+Use `--tls-mode records` or `--tls-mode packets` to force fragmentation, or `--tls-mode direct` to forward TLS intact. Explicit modes skip automatic learning. Proxy-only mode defaults to TLS record fragmentation. [sing-box TLS fragmentation](https://sing-box.sagernet.org/configuration/route/rule_action/#tls_fragment)
 
 ## Dependency setup
 

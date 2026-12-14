@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 from base64 import b64encode
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 import ctypes
@@ -80,7 +81,9 @@ LINUX_ROUTE_RULE_PRIORITY = 18443
 LINUX_PRESERVE_PRIORITY = LINUX_ROUTE_RULE_PRIORITY - 1
 LINUX_PRESERVE_PROTOCOL = "242"
 LINUX_EGRESS_PRIORITY = LINUX_PRESERVE_PRIORITY - 1
+LINUX_TUN_SOURCE_PRIORITY = LINUX_EGRESS_PRIORITY - 1
 LINUX_EGRESS_MARK = 0x4652444D
+DIRECT_RECONNECT_GRACE = 10
 LOCAL_NETWORKS = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
@@ -388,9 +391,55 @@ def existing_route_prefixes():
     return sorted(prefixes)
 
 
-def linux_tcp_connections(ss):
-    output = subprocess.check_output([ss, "-H", "-n", "-t", "-e", "state", "established"],
-                                     text=True, stderr=subprocess.DEVNULL, timeout=2)
+def established_peer_routes():
+    # These TUN backends can exempt only whole addresses. Require repeated connections to the same service.
+    mac = sys.platform == "darwin"
+    command = (["/usr/sbin/netstat", "-anvW", "-p", "tcp"] if mac else
+               [str(Path(os.environ["SystemRoot"]) / "System32/netstat.exe"), "-no"])
+    try:
+        output = subprocess.check_output(command, encoding="ascii", errors="replace",
+                                         stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+    peers = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields or not fields[0].lower().startswith("tcp"):
+            continue
+        try:
+            if mac:
+                if fields[5] != "ESTABLISHED" or min(int(fields[6]), int(fields[7])) < 1024:
+                    continue
+                source, destination = fields[3:5]
+                owner = None
+            else:
+                if fields[3] != "ESTABLISHED":
+                    continue
+                source, destination = fields[1:3]
+                owner = int(fields[4])
+            local, _, sport = source.rpartition("." if mac else ":")
+            remote, _, dport = destination.rpartition("." if mac else ":")
+            address = ip_address(remote.strip("[]"))
+            address = getattr(address, "ipv4_mapped", None) or address
+            if (address.is_global and not address.is_multicast and 0 < int(dport) < 49152
+                    and 49152 <= int(sport) <= 65535):
+                peers.setdefault((owner, local, address, dport), set()).add(sport)
+        except (IndexError, ValueError):
+            continue
+    return {str(ip_network(address)) for (_, _, address, _), ports in peers.items() if len(ports) >= 2}
+
+
+def linux_tcp_connections(ss, peers=None):
+    args = ["-H", "-n", "-t", "-e", "state", "established"]
+    options = dict(text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=2)
+    try:
+        extra = ["-O", "-i"] if peers is not None else []
+        output = subprocess.check_output([ss, *extra, *args], **options)
+    except subprocess.CalledProcessError:
+        if peers is None:
+            raise
+        output = subprocess.check_output([ss, *args], **options)
     connections = {}
     for line in output.splitlines():
         fields = line.split()
@@ -408,43 +457,98 @@ def linux_tcp_connections(ss):
         remote = getattr(remote, "ipv4_mapped", None) or remote
         cookie = next((field for field in fields[4:] if field.startswith("sk:")), None)
         if local.version == remote.version and cookie is not None and all(0 < port <= 65535 for port in ports):
-            connections[local, ports[0], remote, ports[1]] = cookie
+            flow = local, ports[0], remote, ports[1]
+            connections[flow] = cookie
+            if peers is not None and remote.is_global and not remote.is_multicast and ports[0] >= 1024:
+                stats = dict(token.split(":", 1) for token in fields[4:] if ":" in token)
+                with suppress(KeyError, ValueError):
+                    uid = int(stats["uid"])
+                    # A TCP handshake alone can succeed even when the service is unreachable.
+                    healthy = (int(stats.get("bytes_acked", 0)) > 1024 and int(stats.get("bytes_received", 0)) >= 1024
+                               and int(stats.get("lastrcv", 0)) < 120000)
+                    if uid > 0:
+                        peers[flow] = ((uid, remote, ports[1]), healthy)
     return connections
 
 
 @contextmanager
-def preserve_linux_tcp(inbound):
+def preserve_linux_tcp(inbound, observations=None):
     ip = shutil.which("ip", path=SYSTEM_PATH)
     ss = shutil.which("ss", path=SYSTEM_PATH)
     active = {}
+    confirmed = set()
+    learned = {}
+    targets = {}
+    tun_sources = {ip_address(address.split("/")[0]) for address in inbound.get("address", ())}
     next_check = monotonic() + 2
 
-    def change(family, action, flow, target):
-        local, source_port, remote, destination_port = flow
-        args = [ip, f"-{family}", "rule", action, "pref", str(LINUX_PRESERVE_PRIORITY),
-                "protocol", LINUX_PRESERVE_PROTOCOL, "from", str(local), "to", str(remote),
-                "ipproto", "tcp", "sport", str(source_port), "dport", str(destination_port), "goto", str(target)]
+    def policy_rule(family, action, priority, *match):
+        args = [ip, f"-{family}", "rule", action, "pref", str(priority), "protocol", LINUX_PRESERVE_PROTOCOL, *match]
         with suppress(OSError, subprocess.SubprocessError):
             return subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2).returncode == 0
         return False
 
+    def change(family, action, flow, target):
+        if len(flow) == 3:
+            uid, remote, destination_port = flow
+            match = ["iif", "lo", "uidrange", f"{uid}-{uid}", "to", str(remote), "ipproto", "tcp"]
+        else:
+            local, source_port, remote, destination_port = flow
+            match = ["from", str(local), "to", str(remote), "ipproto", "tcp", "sport", str(source_port)]
+        return policy_rule(family, action, LINUX_PRESERVE_PRIORITY, *match, "dport", str(destination_port), "goto", str(target))
+
+    def learn(peer, target):
+        if peer in learned or (len(learned) < 256 and change(peer[1].version, "add", peer, target)):
+            learned[peer] = target, monotonic() + DIRECT_RECONNECT_GRACE
+
     def prune():
         nonlocal next_check
-        if not active or monotonic() < next_check:
+        if not (active or learned or confirmed or observations) or monotonic() < next_check:
             return
-        next_check = monotonic() + 2
+        now = monotonic()
+        next_check = now + 2
         with suppress(OSError, subprocess.SubprocessError):
-            connections = linux_tcp_connections(ss)
+            peers = {}
+            direct = set()
+            if observations:
+                for _ in range(len(observations)):
+                    direct.add(observations.popleft())
+            connections = linux_tcp_connections(ss, peers if learned or confirmed or direct else None)
             for flow, (cookie, target) in list(active.items()):
                 if connections.get(flow) != cookie and change(flow[0].version, "del", flow, target):
                     del active[flow]
+            confirmed.intersection_update(connections.values())
+            owners = {}
+            for flow, (peer, _) in peers.items():
+                if flow[0] in tun_sources and peer[1:] in direct:
+                    owners.setdefault(peer[1:], set()).add(peer[0])
+            for flow, (peer, healthy) in peers.items():
+                if flow[0] in tun_sources:
+                    known = connections[flow] in confirmed or owners.get(peer[1:]) == {peer[0]}
+                    if healthy and flow[0] in targets and known:
+                        confirmed.add(connections[flow])
+                        learn(peer, targets[flow[0]])
+                elif peer in learned:
+                    target, expires = learned[peer]
+                    if healthy:
+                        learn(peer, target)
+                    elif now >= expires and flow not in active:
+                        # Keep idle native sockets working as new attempts return to automatic routing.
+                        if change(flow[0].version, "add", flow, target):
+                            active[flow] = connections[flow], target
+                        else:
+                            learned[peer] = target, now + DIRECT_RECONNECT_GRACE
+            for peer, (target, expires) in list(learned.items()):
+                if now >= expires and change(peer[1].version, "del", peer, target):
+                    del learned[peer]
 
     try:
         if ip is not None and ss is not None:
             networks = tuple(map(ip_network, inbound["route_address"]))
             excluded = tuple(map(ip_network, inbound.get("route_exclude_address", ())))
             with suppress(OSError, ValueError, subprocess.SubprocessError):
-                connections = linux_tcp_connections(ss)
+                peers = {}
+                connections = linux_tcp_connections(ss, peers if observations is not None else None)
                 for family in {network.version for network in networks}:
                     rules = json.loads(subprocess.check_output([ip, f"-{family}", "-N", "-j", "rule", "show"], timeout=2))
                     priorities = [rule["priority"] for rule in rules if "priority" in rule]
@@ -452,8 +556,14 @@ def preserve_linux_tcp(inbound):
                     for rule in reserved:
                         if (str(rule.get("protocol")) == LINUX_PRESERVE_PROTOCOL
                                 and rule.get("ipproto") in ("tcp", "ipproto-6", 6)
-                                and all(key in rule for key in ("src", "sport", "dst", "dport", "goto"))):
-                            flow = (ip_address(rule["src"]), rule["sport"], ip_address(rule["dst"]), rule["dport"])
+                                and all(key in rule for key in ("dst", "dport", "goto"))):
+                            if "sport" in rule and "src" in rule:
+                                flow = (ip_address(rule["src"]), rule["sport"], ip_address(rule["dst"]), rule["dport"])
+                            elif (rule.get("iif") == "lo" and rule.get("src") == "all"
+                                  and "uid_start" in rule and rule["uid_start"] == rule.get("uid_end")):
+                                flow = (rule["uid_start"], ip_address(rule["dst"]), rule["dport"])
+                            else:
+                                continue
                             if change(family, "del", flow, rule["goto"]):
                                 priorities.remove(LINUX_PRESERVE_PRIORITY)
                     if LINUX_PRESERVE_PRIORITY in priorities:
@@ -462,16 +572,35 @@ def preserve_linux_tcp(inbound):
                     target = min((priority for priority in priorities if priority > LINUX_PRESERVE_PRIORITY), default=None)
                     if target is None:
                         continue
+                    for source in tun_sources:
+                        if source.version != family or observations is None:
+                            continue
+                        # Only traffic already bound to the TUN address stays on its table.
+                        guard = {"priority": LINUX_TUN_SOURCE_PRIORITY, "protocol": LINUX_PRESERVE_PROTOCOL,
+                                 "src": str(source), "iif": "lo", "ipproto": "ipproto-6",
+                                 "table": str(LINUX_ROUTE_TABLE)}
+                        if guard in rules or (LINUX_TUN_SOURCE_PRIORITY not in priorities and policy_rule(
+                                family, "add", LINUX_TUN_SOURCE_PRIORITY, "iif", "lo", "from", str(source),
+                                "ipproto", "tcp", "lookup", str(LINUX_ROUTE_TABLE))):
+                            targets[source] = target
                     for flow, cookie in connections.items():
                         remote = flow[2]
                         if remote.version != family or not any(remote in network for network in networks):
                             continue
                         if not any(remote in network for network in excluded) and change(family, "add", flow, target):
                             active[flow] = (cookie, target)
+                            peer, healthy = peers.get(flow, (None, False))
+                            if healthy:
+                                learn(peer, target)
         yield prune
     finally:
+        for peer, (target, _) in learned.items():
+            change(peer[1].version, "del", peer, target)
         for flow, (_, target) in active.items():
             change(flow[0].version, "del", flow, target)
+        for source in targets:
+            policy_rule(source.version, "del", LINUX_TUN_SOURCE_PRIORITY, "iif", "lo", "from", str(source),
+                        "ipproto", "tcp", "lookup", str(LINUX_ROUTE_TABLE))
 
 
 @contextmanager
@@ -723,15 +852,21 @@ def first_response(streams, client, timeout, *, wait_when_empty=False, dial_read
     return None, b""
 
 
-async def forward_streams(client, upstream):
+async def forward_streams(client, upstream, on_exchange=None):
     loop = asyncio.get_running_loop()
     progress = loop.time()
+    sent = set()
 
     async def copy(source, destination):
-        nonlocal progress
+        nonlocal progress, on_exchange
         while data := await loop.sock_recv(source, 65536):
             await loop.sock_sendall(destination, data)
             progress = loop.time()
+            if on_exchange is not None:
+                sent.add(source)
+                if len(sent) == 2:
+                    on_exchange()
+                    on_exchange = None
             # A busy loopback socket can remain readable and writable indefinitely.
             await asyncio.sleep(0)
         destination.shutdown(socket.SHUT_WR)
@@ -918,10 +1053,15 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 if not hello:
                     return
                 candidates = {}
+                direct = None
 
                 def dial(host, path, timeout):
+                    nonlocal direct
                     with suppress(OSError, HTTPException):
-                        return self.connect_egress(host, target.port, path, timeout)
+                        upstream = self.connect_egress(host, target.port, path, timeout)
+                        if path == "direct":
+                            direct = upstream.sock
+                        return upstream
 
                 def start(upstream):
                     if upstream is None:
@@ -949,7 +1089,14 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 self.connection.setblocking(False)
                 if early := self.rfile.read1():
                     selected.sendall(early)
-                self.server.forward(self.connection, selected)
+                on_exchange = None
+                observations = self.server.observations
+                if (observations is not None and selected is direct and response[:2] == b"\x16\x03"
+                        and response[5:6] == b"\x02"):
+                    address = relay_address(target.hostname, self.server.excluded_routes)
+                    if address is not None:
+                        on_exchange = lambda: observations.append((address, target.port))
+                self.server.forward(self.connection, selected, on_exchange)
         except OSError:
             return
 
@@ -972,9 +1119,9 @@ class TLSFallbackServer(ThreadingHTTPServer):
 
         await self.loop.run_in_executor(None, accept)
 
-    def forward(self, client, upstream):
+    def forward(self, client, upstream, on_exchange):
         def start():
-            task = asyncio.create_task(forward_streams(incoming, outgoing))
+            task = asyncio.create_task(forward_streams(incoming, outgoing, on_exchange))
             self.streams.add(task)
             task.add_done_callback(self.streams.discard)
 
@@ -989,7 +1136,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
 
 
 @contextmanager
-def adaptive_tls_listener(relay=None, system_routes=()):
+def adaptive_tls_listener(relay=None, system_routes=(), observations=None):
     if os.name == "posix":
         import resource
 
@@ -1005,6 +1152,7 @@ def adaptive_tls_listener(relay=None, system_routes=()):
         server.secret = token_hex(24)
         server.authorization = b"Basic " + b64encode(f"freedom:{server.secret}".encode("ascii"))
         server.relay = relay
+        server.observations = observations
         server.excluded_routes = tuple(map(ip_network, (*LOCAL_NETWORKS, *system_routes)))
         thread = Thread(target=asyncio.run, args=(server.serve(),), daemon=True)
         thread.start()
@@ -1420,7 +1568,7 @@ class Relay:
             worker.join()
 
 
-def run_sing_box(executable, config, relay=None):
+def run_sing_box(executable, config, relay=None, observations=None):
     windows = sys.platform == "win32"
     stopping = False
 
@@ -1439,7 +1587,7 @@ def run_sing_box(executable, config, relay=None):
             inbound = config["inbounds"][0]
             prune = None
             if sys.platform == "linux" and inbound["type"] == "tun":
-                prune = routes.enter_context(preserve_linux_tcp(inbound))
+                prune = routes.enter_context(preserve_linux_tcp(inbound, observations))
                 config = routes.enter_context(linux_system_egress(config))
             if stopping:
                 return 130
@@ -1486,9 +1634,13 @@ def run_native_redirect(relay_proxy=None, tls_mode="auto", relay_profile=None):
     backend = ensure_sing_box(privileged=True)
     with route_lock(), ExitStack() as resources:
         routes = existing_route_prefixes()
-        system_routes = sorted(set(routes or ()).union(read_direct_routes()))
-        relay = adaptive = None
+        system_routes = set(routes or ()).union(read_direct_routes())
+        relay = adaptive = observations = None
         if tls_mode == "auto" and routes is not None:
+            if sys.platform == "linux":
+                observations = deque(maxlen=512)
+            else:
+                system_routes.update(established_peer_routes())
             if relay_proxy is not None:
                 host = relay_proxy.hostname
                 relay = Relay({"outbounds": [{
@@ -1508,9 +1660,9 @@ def run_native_redirect(relay_proxy=None, tls_mode="auto", relay_profile=None):
                         print(f"Built-in relay setup failed. Continuing with direct routing. {error}",
                               file=sys.stderr, flush=True)
         if tls_mode == "auto":
-            adaptive = resources.enter_context(adaptive_tls_listener(relay, system_routes))
+            adaptive = resources.enter_context(adaptive_tls_listener(relay, system_routes, observations))
         config = sing_box_config(False, tls_mode, system_routes, relay=relay, ipv6=has_ipv6_route(), adaptive_tls=adaptive)
-        return run_sing_box(backend, config, relay)
+        return run_sing_box(backend, config, relay, observations)
 
 
 def main():
