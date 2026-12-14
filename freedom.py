@@ -1713,7 +1713,7 @@ def watch_routes(history, directory, config):
     if dynamic:
         publish(previous)
         route = config["route"]
-        files = [*route.get("rule_set", ()), {"type": "local", "tag": "services", "path": str(path)}]
+        files = [*route.get("rule_set", ()), {"type": "local", "tag": "services", "format": "source", "path": str(path)}]
         rules = list(route["rules"])
         index = next(i for i, rule in enumerate(rules) if rule["action"] == "sniff")
         rules.insert(index, {"network": "tcp", "rule_set": "services", "action": "route", "outbound": "direct"})
