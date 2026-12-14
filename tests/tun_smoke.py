@@ -1,4 +1,4 @@
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import http.client
 from ipaddress import ip_address
 import json
@@ -93,6 +93,41 @@ def verify_udp(address, port):
         assert client.recv(4096) == BODY
 
 
+def verify_live_rules(history, tls):
+    def check_body(expected):
+        until = monotonic() + 12
+        while True:
+            try:
+                verify_http(TEST_IPS[0], TLS_PORT, tls, expected=expected)
+                return
+            except AssertionError:
+                if monotonic() >= until:
+                    raise
+                sleep(0.5)
+
+    # Use the same long-lived connection before, during and after a rule change.
+    with closing(http.client.HTTPConnection(TEST_IPS[0], TLS_PORT, timeout=5)) as active:
+        active.connect()
+        active.sock = tls.wrap_socket(active.sock, server_hostname="localhost")
+        original = active.sock
+
+        def exchange():
+            active.request("GET", "/check", headers={"X-Padding": "a" * 2048})
+            assert active.getresponse().read() == BODY and active.sock is original
+
+        exchange()
+        check_body(RELAY_BODY)
+        verify_http(TEST_IPS[0], HTTP_PORT)
+        verify_http(TEST_IPS[1], TLS_PORT, tls)
+        exchange()
+        history.paths = {("previous",)}
+        history.refresh()
+        assert history.generation > 0
+        check_body(BODY)
+        exchange()
+    print("Live TCP rules applied and withdrawn without moving an established TLS stream.")
+
+
 def main():
     linux = sys.platform == "linux"
     if linux:
@@ -120,7 +155,8 @@ def main():
             # Allow the isolated test destinations to exercise the public relay path.
             stack.enter_context(patch.dict(APP["relay_destination"].__globals__,
                                            relay_address=lambda host, _: ip_address(host) if host in TEST_IPS else None))
-            adaptive = stack.enter_context(APP["adaptive_tls_listener"](relay))
+            history = APP["RouteHistory"]()
+            adaptive = stack.enter_context(APP["adaptive_tls_listener"](relay, history=history))
             config = APP["sing_box_config"](False, tls_mode="auto", system_routes=[BYPASS_ROUTES[-1]],
                                           relay=relay, adaptive_tls=adaptive)
 
@@ -140,6 +176,12 @@ def main():
                     "network": network, "port": external, "action": "route-options",
                     "override_address": "127.0.0.1", "override_port": origin,
                 })
+            # Exercise the portable rule file on Linux as well as the two native readers.
+            stack.enter_context(patch.dict(APP["watch_routes"].__wrapped__.__globals__, NETWORK_CHECK_INTERVAL=120))
+            with patch.object(sys, "platform", "darwin" if linux else sys.platform):
+                config = stack.enter_context(APP["watch_routes"](history, directory, config))
+            rule = next(r for r in config["route"]["rules"] if r.get("rule_set") == "services")
+            rule.update(override_address="127.0.0.1", override_port=relay_port)
             path = Path(directory) / "config.json"
             relay_path = Path(directory) / "relay.json"
             for candidate, settings in ((path, config), (relay_path, relay.config)):
@@ -158,6 +200,7 @@ def main():
                     for family in ("-4", "-6"):
                         rules = json.loads(subprocess.check_output(["ip", "-j", family, "rule", "show"]))
                         assert any(rule.get("fwmark") == hex(APP["LINUX_EGRESS_MARK"]) for rule in rules)
+                verify_live_rules(history, client_tls)
                 for address in TEST_IPS:
                     verify_http(address, HTTP_PORT)
                     verify_http(address, TLS_PORT, client_tls)

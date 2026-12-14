@@ -4,7 +4,7 @@
 import argparse
 import asyncio
 from base64 import b64encode
-from collections import deque
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 import ctypes
@@ -84,6 +84,7 @@ LINUX_EGRESS_PRIORITY = LINUX_PRESERVE_PRIORITY - 1
 LINUX_TUN_SOURCE_PRIORITY = LINUX_EGRESS_PRIORITY - 1
 LINUX_EGRESS_MARK = 0x4652444D
 DIRECT_RECONNECT_GRACE = 10
+NETWORK_CHECK_INTERVAL = 5
 LOCAL_NETWORKS = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
@@ -347,35 +348,51 @@ def route_lock():
         yield
 
 
-def windows_route_entries(version):
+def windows_route_entries(version, *, gateways=False):
     netsh = Path(os.environ["SystemRoot"]) / "System32/netsh.exe"
     output = subprocess.check_output([str(netsh), "interface", f"ipv{version}", "show", "route", "store=active"],
                                      encoding="ascii", errors="replace", timeout=10)
-    return [(fields[3], fields[4]) for fields in map(str.split, output.splitlines())
+    return [(fields[3], fields[4], tuple(fields[5:])) if gateways else (fields[3], fields[4])
+            for fields in map(str.split, output.splitlines())
             if len(fields) >= 5 and "/" in fields[3] and fields[4].isdigit()]
 
 
-def existing_route_prefixes():
+def existing_route_prefixes(paths=None, *, running=False):
+    entries = []
     try:
         if sys.platform == "linux":
             ip = require_command("ip")
-            destinations = []
             for family in ("-4", "-6"):
                 output = subprocess.check_output([ip, "-j", family, "route", "show", "table", "all"], timeout=5)
-                destinations.extend(route["dst"] for route in json.loads(output)
-                                    if "dst" in route and str(route.get("table")) != str(LINUX_ROUTE_TABLE))
+                for route in json.loads(output):
+                    if str(route.get("table")) != str(LINUX_ROUTE_TABLE) and "dst" in route:
+                        entries.append((route["dst"], route.get("dev"),
+                                        (route.get("gateway"), route.get("prefsrc"), route.get("metric"))))
         elif sys.platform == "darwin":
             output = subprocess.check_output(["/usr/sbin/netstat", "-rnW"], text=True, timeout=5)
-            destinations = [line.split()[0] for line in output.splitlines() if line.strip()]
+            interface = 3
+            for fields in map(str.split, output.splitlines()):
+                if "Netif" in fields:
+                    interface = fields.index("Netif")
+                elif len(fields) > interface and not any(flag in fields[2] for flag in "WL"):
+                    entries.append((fields[0], fields[interface], fields[1]))
         else:
-            destinations = [prefix for version in (4, 6) for prefix, _ in windows_route_entries(version)]
+            for version in (4, 6):
+                entries.extend(windows_route_entries(version, gateways=True))
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-        print("Could not read existing routes. Using direct TLS and keeping private networks on the system route.",
-              file=sys.stderr, flush=True)
         return None
 
+    # Ignore routes installed on our own tunnel, including split defaults.
+    tunnel = {device for dst, device, _ in entries if running and device and dst.split("/")[0] in
+              ("198.18.0.1", "198.18.0.2", "fdfe:dcba:9876::1", "fdfe:dcba:9876::2")}
     prefixes = set()
-    for destination in destinations:
+    for destination, device, gateway in entries:
+        if device in tunnel:
+            continue
+        if destination == "default":
+            if paths is not None:
+                paths.add((destination, device, gateway))
+            continue
         address, _, length = destination.strip().partition("/")
         address = address.split("%", 1)[0]
         if sys.platform == "darwin" and address.replace(".", "").isdigit() and address.count(".") < 3:
@@ -386,6 +403,8 @@ def existing_route_prefixes():
             prefix = ip_network(f"{address}/{length}" if length else address, strict=False)
         except ValueError:
             continue
+        if paths is not None and not (prefix.is_link_local or prefix.is_multicast or prefix.is_loopback):
+            paths.add((str(prefix), device, gateway))
         if prefix.prefixlen:
             prefixes.add(str(prefix))
     return sorted(prefixes)
@@ -430,6 +449,81 @@ def established_peer_routes():
     return {str(ip_network(address)) for (_, _, address, _), ports in peers.items() if len(ports) >= 2}
 
 
+class TLSTransfer:
+    """Lifetime and payload counters for one TLS stream."""
+
+    def __init__(self, endpoint, sent, received, *, direct=True):
+        self.endpoint = endpoint
+        self.direct = direct
+        self.sent = sent
+        self.received = received
+        self.socket_id = None
+        self.closed = False
+        self.last_received = monotonic()
+        self.baseline = (0, 0)
+
+    def current(self):
+        return not self.closed and self.sent > self.baseline[0] and self.received > self.baseline[1]
+
+
+class RouteHistory:
+    def __init__(self, paths=None):
+        self.lock = Lock()
+        self.transfers = set()
+        self.timings = {}
+        self.generation = 0
+        self.paths = paths
+        self.system_routes = ()
+
+    def refresh(self):
+        paths = set()
+        prefixes = existing_route_prefixes(paths, running=True)
+        if prefixes is None or paths == self.paths:
+            return
+        with self.lock:
+            self.paths = paths
+            self.system_routes = tuple(map(ip_network, prefixes))
+            self.generation += 1
+            self.timings.clear()
+            for transfer in self.transfers:
+                transfer.baseline = transfer.sent, transfer.received
+
+    def record(self, transfer, latency, generation):
+        with self.lock:
+            if self.generation != generation:
+                return
+            if len(self.transfers) < 512:
+                self.transfers.add(transfer)
+            previous = self.timings.pop(transfer.endpoint, None)
+            if not transfer.direct:
+                return
+            now = monotonic()
+            if previous and now < previous[2]:
+                mean, deviation, _ = previous
+                deviation += (abs(latency - mean) - deviation) / 4
+                mean += (latency - mean) / 8
+            else:
+                mean, deviation = latency, latency / 2
+            if len(self.timings) >= 512:
+                self.timings.pop(next(iter(self.timings)))
+            self.timings[transfer.endpoint] = mean, deviation, now + 120
+
+    def timeouts(self, endpoint):
+        with self.lock:
+            sample = self.timings.get(endpoint)
+        if sample is None or monotonic() >= sample[2]:
+            return SILENT_TLS_FALLBACK_DELAY, DIRECT_TLS_TIMEOUT
+        estimate = sample[0] + 4 * sample[1]
+        return min(3.5, max(0.4, estimate)), min(DIRECT_TLS_TIMEOUT, max(3, 4 * estimate))
+
+    def direct_services(self):
+        now = monotonic()
+        with self.lock:
+            eligible = {flow.endpoint for flow in self.transfers if flow.direct and flow.current()
+                        and min(flow.sent, flow.received) >= 1024 and now - flow.last_received < 120}
+            return eligible.difference(flow.endpoint for flow in self.transfers if not flow.direct)
+
+
 def linux_tcp_connections(ss, peers=None):
     args = ["-H", "-n", "-t", "-e", "state", "established"]
     options = dict(text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=2)
@@ -462,21 +556,21 @@ def linux_tcp_connections(ss, peers=None):
             if peers is not None and remote.is_global and not remote.is_multicast and ports[0] >= 1024:
                 stats = dict(token.split(":", 1) for token in fields[4:] if ":" in token)
                 with suppress(KeyError, ValueError):
-                    uid = int(stats["uid"])
+                    uid = int(stats.get("uid", 0))
                     # A TCP handshake alone can succeed even when the service is unreachable.
-                    healthy = (int(stats.get("bytes_acked", 0)) > 1024 and int(stats.get("bytes_received", 0)) >= 1024
-                               and int(stats.get("lastrcv", 0)) < 120000)
-                    if uid > 0:
-                        peers[flow] = ((uid, remote, ports[1]), healthy)
+                    sent = int(stats.get("bytes_acked", 0)) - 1  # TCP counts the initial SYN.
+                    received = int(stats.get("bytes_received", 0))
+                    healthy = uid > 0 and min(sent, received) >= 1024 and int(stats.get("lastrcv", 120000)) < 120000
+                    peers[flow] = ((uid, remote, ports[1]), healthy, (sent, received))
     return connections
 
 
 @contextmanager
-def preserve_linux_tcp(inbound, observations=None):
+def preserve_linux_tcp(inbound, history=None):
     ip = shutil.which("ip", path=SYSTEM_PATH)
     ss = shutil.which("ss", path=SYSTEM_PATH)
     active = {}
-    confirmed = set()
+    generation = history.generation if history else 0
     learned = {}
     targets = {}
     tun_sources = {ip_address(address.split("/")[0]) for address in inbound.get("address", ())}
@@ -502,35 +596,50 @@ def preserve_linux_tcp(inbound, observations=None):
             learned[peer] = target, monotonic() + DIRECT_RECONNECT_GRACE
 
     def prune():
-        nonlocal next_check
-        if not (active or learned or confirmed or observations) or monotonic() < next_check:
+        nonlocal next_check, generation
+        if not (active or learned or (targets and history.transfers)) or monotonic() < next_check:
             return
         now = monotonic()
         next_check = now + 2
+        transfers = ()
+        sample_generation = 0
+        if history is not None:
+            with history.lock:
+                transfers = tuple(history.transfers)
+                sample_generation = history.generation
         with suppress(OSError, subprocess.SubprocessError):
             peers = {}
-            direct = set()
-            if observations:
-                for _ in range(len(observations)):
-                    direct.add(observations.popleft())
-            connections = linux_tcp_connections(ss, peers if learned or confirmed or direct else None)
+            connections = linux_tcp_connections(ss, peers if learned or transfers else None)
             for flow, (cookie, target) in list(active.items()):
                 if connections.get(flow) != cookie and change(flow[0].version, "del", flow, target):
                     del active[flow]
-            confirmed.intersection_update(connections.values())
-            owners = {}
-            for flow, (peer, _) in peers.items():
-                if flow[0] in tun_sources and peer[1:] in direct:
-                    owners.setdefault(peer[1:], set()).add(peer[0])
-            for flow, (peer, healthy) in peers.items():
+            conflicts = {transfer.endpoint for transfer in transfers if not transfer.direct}
+            for peer, (target, _) in list(learned.items()):
+                if generation != sample_generation or peer[1:] in conflicts:
+                    learned[peer] = target, 0
+            generation = sample_generation
+            # Only bind an unambiguous live stream. A reused tuple gets a different socket cookie.
+            counts = Counter(flow[2:] for flow in connections if flow[0] in tun_sources)
+            candidates = {flow[2:]: flow for flow in peers if flow[0] in targets and counts[flow[2:]] == 1}
+            for transfer in transfers:
+                if transfer.closed or transfer.endpoint in conflicts:
+                    continue
+                flow = transfer.socket_id[0] if transfer.socket_id else candidates.get(transfer.endpoint)
+                if flow not in peers:
+                    continue
+                peer, healthy, totals = peers[flow]
+                identity = flow, connections[flow]
+                if transfer.socket_id is None and totals == (transfer.sent, transfer.received):
+                    transfer.socket_id = identity
+                if (healthy and transfer.socket_id == identity and transfer.current()
+                        and generation == history.generation):
+                    learn(peer, targets[flow[0]])
+            for flow, (peer, healthy, _) in peers.items():
                 if flow[0] in tun_sources:
-                    known = connections[flow] in confirmed or owners.get(peer[1:]) == {peer[0]}
-                    if healthy and flow[0] in targets and known:
-                        confirmed.add(connections[flow])
-                        learn(peer, targets[flow[0]])
-                elif peer in learned:
+                    continue
+                if peer in learned:
                     target, expires = learned[peer]
-                    if healthy:
+                    if healthy and expires:
                         learn(peer, target)
                     elif now >= expires and flow not in active:
                         # Keep idle native sockets working as new attempts return to automatic routing.
@@ -548,7 +657,7 @@ def preserve_linux_tcp(inbound, observations=None):
             excluded = tuple(map(ip_network, inbound.get("route_exclude_address", ())))
             with suppress(OSError, ValueError, subprocess.SubprocessError):
                 peers = {}
-                connections = linux_tcp_connections(ss, peers if observations is not None else None)
+                connections = linux_tcp_connections(ss, peers if history is not None else None)
                 for family in {network.version for network in networks}:
                     rules = json.loads(subprocess.check_output([ip, f"-{family}", "-N", "-j", "rule", "show"], timeout=2))
                     priorities = [rule["priority"] for rule in rules if "priority" in rule]
@@ -573,7 +682,7 @@ def preserve_linux_tcp(inbound, observations=None):
                     if target is None:
                         continue
                     for source in tun_sources:
-                        if source.version != family or observations is None:
+                        if source.version != family or history is None:
                             continue
                         # Only traffic already bound to the TUN address stays on its table.
                         guard = {"priority": LINUX_TUN_SOURCE_PRIORITY, "protocol": LINUX_PRESERVE_PROTOCOL,
@@ -589,7 +698,7 @@ def preserve_linux_tcp(inbound, observations=None):
                             continue
                         if not any(remote in network for network in excluded) and change(family, "add", flow, target):
                             active[flow] = (cookie, target)
-                            peer, healthy = peers.get(flow, (None, False))
+                            peer, healthy, _ = peers.get(flow, (None, False, None))
                             if healthy:
                                 learn(peer, target)
         yield prune
@@ -852,21 +961,29 @@ def first_response(streams, client, timeout, *, wait_when_empty=False, dial_read
     return None, b""
 
 
-async def forward_streams(client, upstream, on_exchange=None):
+async def forward_streams(client, upstream, observation=None):
     loop = asyncio.get_running_loop()
     progress = loop.time()
-    sent = set()
+    transfer = None
+    exchanged = False
+    if observation:
+        history, transfer, latency, generation = observation
+        initial = transfer.sent, transfer.received
 
     async def copy(source, destination):
-        nonlocal progress, on_exchange
+        nonlocal progress, exchanged
         while data := await loop.sock_recv(source, 65536):
             await loop.sock_sendall(destination, data)
             progress = loop.time()
-            if on_exchange is not None:
-                sent.add(source)
-                if len(sent) == 2:
-                    on_exchange()
-                    on_exchange = None
+            if transfer is not None:
+                if source is client:
+                    transfer.sent += len(data)
+                else:
+                    transfer.received += len(data)
+                    transfer.last_received = monotonic()
+                if not exchanged and transfer.sent > initial[0] and transfer.received > initial[1]:
+                    history.record(transfer, latency, generation)
+                    exchanged = True
             # A busy loopback socket can remain readable and writable indefinitely.
             await asyncio.sleep(0)
         destination.shutdown(socket.SHUT_WR)
@@ -889,6 +1006,10 @@ async def forward_streams(client, upstream, on_exchange=None):
         except OSError:
             pass
         finally:
+            if transfer is not None:
+                transfer.closed = True
+                with history.lock:
+                    history.transfers.discard(transfer)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -955,11 +1076,12 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             raise
         return connection
 
-    def select_tls_stream(self, host, hello, candidates, dial, start):
+    def select_tls_stream(self, host, hello, candidates, dial, start, timeouts):
+        silence, budget = timeouts
         grace = 1.5
         relay = self.server.relay
         with ExitStack() as direct_dials, ExitStack() as relay_dial:
-            ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "direct", DIRECT_TLS_TIMEOUT)))
+            ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "direct", budget)))
             pending = {ready: take}
             relay_ready = relay_stream = None
 
@@ -979,9 +1101,9 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         relay_dial.close()
 
             started = monotonic()
-            direct_deadline = started + DIRECT_TLS_TIMEOUT
+            direct_deadline = started + budget
             selected, response = wait_until(direct_deadline, partial_timeout=grace,
-                                            first_byte_deadline=started + SILENT_TLS_FALLBACK_DELAY)
+                                            first_byte_deadline=started + silence)
             if selected is not None:
                 return selected, response
             relay_after = monotonic()
@@ -990,13 +1112,13 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 relay_after = max(relay_after, direct_deadline)
             ready, take = direct_dials.enter_context(pending_tls_dial(lambda: dial(host, "fragmented", 3)))
             pending[ready] = take
-            same_route_deadline = relay_after + DIRECT_TLS_TIMEOUT
+            same_route_deadline = relay_after + budget
 
             # Keep reading the direct streams while the backup dials and its DNS lookup run.
             selected, response = wait_until(relay_after + grace)
             if selected is not None:
                 return selected, response
-            excluded = self.server.excluded_routes
+            excluded = self.server.excluded_routes + self.server.history.system_routes
             if relay is None or not relay.available or relay_address(host, excluded) is None:
                 return wait_until(same_route_deadline)
 
@@ -1075,10 +1197,17 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         candidates[upstream.sock] = bytearray()
                         return upstream.sock
 
-                if replayable:
-                    selected, response = self.select_tls_stream(target.hostname, hello, candidates, dial, start)
+                history = self.server.history
+                generation = history.generation
+                address = relay_address(target.hostname, self.server.excluded_routes + history.system_routes)
+                endpoint = (address, target.port)
+                started = monotonic()
+                if replayable and address is not None:
+                    selected, response = self.select_tls_stream(target.hostname, hello, candidates, dial, start,
+                                                                 history.timeouts(endpoint))
                 else:
                     selected, response = start(dial(target.hostname, "direct", DIRECT_TLS_TIMEOUT)), b""
+                latency = monotonic() - started
                 if selected is None:
                     return
                 for candidate in candidates:
@@ -1089,14 +1218,13 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 self.connection.setblocking(False)
                 if early := self.rfile.read1():
                     selected.sendall(early)
-                on_exchange = None
-                observations = self.server.observations
-                if (observations is not None and selected is direct and response[:2] == b"\x16\x03"
+                observation = None
+                if (address is not None and response[:2] == b"\x16\x03"
                         and response[5:6] == b"\x02"):
-                    address = relay_address(target.hostname, self.server.excluded_routes)
-                    if address is not None:
-                        on_exchange = lambda: observations.append((address, target.port))
-                self.server.forward(self.connection, selected, on_exchange)
+                    transfer = TLSTransfer(endpoint, len(hello) + len(early or b""), len(response),
+                                           direct=selected is direct)
+                    observation = history, transfer, latency, generation
+                self.server.forward(self.connection, selected, observation)
         except OSError:
             return
 
@@ -1119,9 +1247,9 @@ class TLSFallbackServer(ThreadingHTTPServer):
 
         await self.loop.run_in_executor(None, accept)
 
-    def forward(self, client, upstream, on_exchange):
+    def forward(self, client, upstream, observation):
         def start():
-            task = asyncio.create_task(forward_streams(incoming, outgoing, on_exchange))
+            task = asyncio.create_task(forward_streams(incoming, outgoing, observation))
             self.streams.add(task)
             task.add_done_callback(self.streams.discard)
 
@@ -1136,7 +1264,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
 
 
 @contextmanager
-def adaptive_tls_listener(relay=None, system_routes=(), observations=None):
+def adaptive_tls_listener(relay=None, system_routes=(), history=None):
     if os.name == "posix":
         import resource
 
@@ -1152,7 +1280,7 @@ def adaptive_tls_listener(relay=None, system_routes=(), observations=None):
         server.secret = token_hex(24)
         server.authorization = b"Basic " + b64encode(f"freedom:{server.secret}".encode("ascii"))
         server.relay = relay
-        server.observations = observations
+        server.history = history or RouteHistory()
         server.excluded_routes = tuple(map(ip_network, (*LOCAL_NETWORKS, *system_routes)))
         thread = Thread(target=asyncio.run, args=(server.serve(),), daemon=True)
         thread.start()
@@ -1568,7 +1696,55 @@ class Relay:
             worker.join()
 
 
-def run_sing_box(executable, config, relay=None, observations=None):
+@contextmanager
+def watch_routes(history, directory, config):
+    # The non-Linux backends can reload per-service rules without moving established sockets.
+    path = Path(directory) / "services.json"
+    dynamic = sys.platform in ("win32", "darwin")
+    previous = set()
+
+    def publish(services):
+        rules = [{"ip_cidr": str(ip_network(address)), "port": port}
+                 for address, port in sorted(services, key=str)]
+        pending = path.with_suffix(".new")
+        pending.write_text(json.dumps({"version": 3, "rules": rules}), encoding="utf-8")
+        pending.replace(path)
+
+    if dynamic:
+        publish(previous)
+        route = config["route"]
+        files = [*route.get("rule_set", ()), {"type": "local", "tag": "services", "path": str(path)}]
+        rules = list(route["rules"])
+        index = next(i for i, rule in enumerate(rules) if rule["action"] == "sniff")
+        rules.insert(index, {"network": "tcp", "rule_set": "services", "action": "route", "outbound": "direct"})
+        config = {**config, "route": {**route, "rule_set": files, "rules": rules}}
+
+    stop = Event()
+
+    def watch():
+        nonlocal previous
+        next_check = monotonic() + NETWORK_CHECK_INTERVAL
+        while not stop.wait(1):
+            if monotonic() >= next_check:
+                history.refresh()
+                next_check = monotonic() + NETWORK_CHECK_INTERVAL
+            if dynamic and not stop.is_set():
+                services = history.direct_services()
+                if services != previous:
+                    with suppress(OSError):
+                        publish(services)
+                        previous = services
+
+    worker = Thread(target=watch, daemon=True)
+    worker.start()
+    try:
+        yield config
+    finally:
+        stop.set()
+        worker.join(timeout=1)
+
+
+def run_sing_box(executable, config, relay=None, history=None):
     windows = sys.platform == "win32"
     stopping = False
 
@@ -1587,8 +1763,10 @@ def run_sing_box(executable, config, relay=None, observations=None):
             inbound = config["inbounds"][0]
             prune = None
             if sys.platform == "linux" and inbound["type"] == "tun":
-                prune = routes.enter_context(preserve_linux_tcp(inbound, observations))
+                prune = routes.enter_context(preserve_linux_tcp(inbound, history))
                 config = routes.enter_context(linux_system_egress(config))
+            if history is not None:
+                config = routes.enter_context(watch_routes(history, directory, config))
             if stopping:
                 return 130
             path.write_text(json.dumps(config), encoding="utf-8")
@@ -1633,13 +1811,16 @@ def run_native_redirect(relay_proxy=None, tls_mode="auto", relay_profile=None):
         os.execv(sudo, [sudo, "--", *elevation_command(*flags)])
     backend = ensure_sing_box(privileged=True)
     with route_lock(), ExitStack() as resources:
-        routes = existing_route_prefixes()
+        paths = set()
+        routes = existing_route_prefixes(paths)
+        if routes is None:
+            print("Could not read existing routes. Using direct TLS and keeping private networks on the system route.",
+                  file=sys.stderr, flush=True)
         system_routes = set(routes or ()).union(read_direct_routes())
-        relay = adaptive = observations = None
+        relay = adaptive = None
+        history = RouteHistory(paths) if tls_mode == "auto" else None
         if tls_mode == "auto" and routes is not None:
-            if sys.platform == "linux":
-                observations = deque(maxlen=512)
-            else:
+            if sys.platform != "linux":
                 system_routes.update(established_peer_routes())
             if relay_proxy is not None:
                 host = relay_proxy.hostname
@@ -1660,9 +1841,9 @@ def run_native_redirect(relay_proxy=None, tls_mode="auto", relay_profile=None):
                         print(f"Built-in relay setup failed. Continuing with direct routing. {error}",
                               file=sys.stderr, flush=True)
         if tls_mode == "auto":
-            adaptive = resources.enter_context(adaptive_tls_listener(relay, system_routes, observations))
+            adaptive = resources.enter_context(adaptive_tls_listener(relay, system_routes, history))
         config = sing_box_config(False, tls_mode, system_routes, relay=relay, ipv6=has_ipv6_route(), adaptive_tls=adaptive)
-        return run_sing_box(backend, config, relay, observations)
+        return run_sing_box(backend, config, relay, history)
 
 
 def main():

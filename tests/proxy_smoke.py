@@ -18,6 +18,8 @@ BODY = b"response from the origin\n"
 
 
 class Origin(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
         body = self.server.response_body
         self.send_response(200)
@@ -54,11 +56,11 @@ def verify_request(origin_port, tls=None):
         connection.close()
 
 
-def tls_contexts(directory):
+def tls_contexts(directory, days=1):
     certificate = Path(directory) / "origin.pem"
     key = Path(directory) / "origin-key.pem"
     subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", str(days),
          "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
          "-keyout", str(key), "-out", str(certificate)],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,

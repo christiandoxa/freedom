@@ -1,7 +1,6 @@
 from argparse import ArgumentTypeError
 import asyncio
 from base64 import b64encode
-from collections import deque
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 import hashlib
 from http.client import HTTPConnection
@@ -431,7 +430,7 @@ class DependencyTests(unittest.TestCase):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
         response = b"\x16\x03\x03\x00\x04\x02\x00\x00\x00"
         for path in ("direct", "fragmented", "relay"):
-            events = deque()
+            history = freedom.RouteHistory()
             upstream, peer = socket.socketpair()
 
             def connect(_handler, _host, _port, route, _timeout):
@@ -440,7 +439,7 @@ class DependencyTests(unittest.TestCase):
                 return Mock(sock=upstream, close=upstream.close)
 
             with self.subTest(path=path), upstream, peer, patch.object(freedom.TLSFallbackHandler, "connect_egress", connect), \
-                    freedom.adaptive_tls_listener(Mock(ipv4_only=False), observations=events) as (port, _, secret), \
+                    freedom.adaptive_tls_listener(Mock(ipv4_only=False), history=history) as (port, _, secret), \
                     closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
                 auth = b64encode(f"freedom:{secret}".encode()).decode()
                 client.set_tunnel("8.8.8.8", 8443, headers={"Proxy-Authorization": f"Basic {auth}"})
@@ -450,13 +449,51 @@ class DependencyTests(unittest.TestCase):
                 self.assertEqual(read_bytes(peer, len(hello)), hello)
                 peer.sendall(response)
                 self.assertEqual(read_bytes(client.sock, len(response)), response)
-                self.assertFalse(events)
+                self.assertFalse(history.timings)
                 for _ in range(2):
                     client.sock.sendall(b"ping")
                     self.assertEqual(read_bytes(peer, 4), b"ping")
                     peer.sendall(b"pong")
                     self.assertEqual(read_bytes(client.sock, 4), b"pong")
-            self.assertEqual(list(events), [(ip_address("8.8.8.8"), 8443)] if path == "direct" else [])
+            self.assertEqual(list(history.timings), [(ip_address("8.8.8.8"), 8443)] if path == "direct" else [])
+            self.assertFalse(history.transfers)
+
+    def test_measured_tls_deadlines_are_bounded_and_expire(self):
+        history = freedom.RouteHistory()
+        flow = freedom.TLSTransfer((ip_address("8.8.8.8"), 443), 1024, 1024)
+        with patch("freedom.monotonic", return_value=0) as clock:
+            defaults = history.timeouts(flow.endpoint)
+            history.record(flow, 0.05, 0)
+            fast = history.timeouts(flow.endpoint)
+            self.assertEqual(fast, (0.4, 3))
+            history.record(flow, 0.9, 0)
+            self.assertGreater(history.timeouts(flow.endpoint)[0], fast[0])
+            history.record(flow, 15, 0)
+            self.assertEqual(history.timeouts(flow.endpoint), (3.5, freedom.DIRECT_TLS_TIMEOUT))
+            clock.return_value = 121
+            self.assertEqual(history.timeouts(flow.endpoint), defaults)
+            with patch("freedom.existing_route_prefixes", return_value=[]):
+                history.refresh()
+            history.record(flow, 0.1, 0)
+            self.assertFalse(history.timings)
+            self.assertFalse(history.direct_services())
+
+    def test_parallel_fallback_vetoes_a_shared_destination_until_it_closes(self):
+        endpoint = ip_address("8.8.8.8"), 443
+        history = freedom.RouteHistory()
+        direct = freedom.TLSTransfer(endpoint, 512, 4096)
+        alternate = freedom.TLSTransfer(endpoint, 2048, 4096, direct=False)
+        history.record(direct, 0.08, 0)
+        self.assertFalse(history.direct_services())
+        direct.sent += 1024
+        self.assertEqual(history.direct_services(), {endpoint})
+        history.record(alternate, 0.2, 0)
+        self.assertFalse(history.direct_services())
+        self.assertFalse(history.timings)
+        history.transfers.discard(alternate)
+        self.assertEqual(history.direct_services(), {endpoint})
+        direct.closed = True
+        self.assertFalse(history.direct_services())
 
     def test_only_half_closed_streams_expire_and_active_downloads_keep_draining(self):
         left, client = socket.socketpair()
@@ -666,6 +703,41 @@ class DependencyTests(unittest.TestCase):
         inbound = freedom.sing_box_config(False, system_routes=prefixes)["inbounds"][0]
         self.assertTrue(prefixes.issubset(inbound["route_exclude_address"]))
 
+    def test_network_refresh_ignores_tun_and_transient_errors_but_not_new_gateway(self):
+        cases = {
+            "linux": [b'[{"dst":"default","dev":"lan","gateway":"192.0.2.1"}]', b'[]'],
+            "win32": ["No Manual 0 0.0.0.0/0 12 192.0.2.1", ""],
+            "darwin": ["Destination Gateway Flags Netif\ndefault 192.0.2.1 UG en0"],
+        }
+        extra = {
+            "linux": b'[{"dst":"default","dev":"lan","gateway":"192.0.2.1"},'
+                     b'{"dst":"0.0.0.0/1","table":18443,"dev":"tun0"}]',
+            "win32": cases["win32"][0]+"\nNo Manual 0 198.18.0.1/32 99 Tun\nNo Manual 0 0.0.0.0/1 99 Tun",
+            "darwin": cases["darwin"][0]+"\n198.18.0.2 198.18.0.1 U utun4\n0/1 198.18.0.1 U utun4",
+        }
+        for system, initial in cases.items():
+            changed = (initial[0].replace(b"192.0.2.1", b"192.0.2.2") if system == "linux" else
+                       initial[0].replace("192.0.2.1", "192.0.2.2"))
+            samples = [*initial, extra[system], *initial[1:], OSError(), changed, *initial[1:]]
+            with self.subTest(system=system), patch.object(freedom.sys, "platform", system), \
+                    patch.dict(freedom.os.environ, SystemRoot="Windows"), patch("freedom.require_command", return_value="ip"), \
+                    patch("freedom.subprocess.check_output", side_effect=samples):
+                paths = set()
+                self.assertEqual(freedom.existing_route_prefixes(paths), [])
+                history = freedom.RouteHistory(paths)
+                flow = freedom.TLSTransfer((ip_address("8.8.8.8"), 443), 2048, 2048)
+                history.record(flow, 0.1, 0)
+                history.refresh()
+                history.refresh()
+                self.assertEqual(history.direct_services(), {flow.endpoint})
+                history.refresh()
+                self.assertFalse(history.direct_services())
+                self.assertEqual(history.generation, 1)
+                flow.sent += 100
+                self.assertFalse(history.direct_services())
+                flow.received += 100
+                self.assertEqual(history.direct_services(), {flow.endpoint})
+
     def test_native_snapshot_needs_distinct_live_connections_to_the_same_service(self):
         samples = {
             "darwin": "tcp4 0 0 192.0.2.1.50100 8.8.8.8.443 ESTABLISHED 4096 8192",
@@ -717,7 +789,7 @@ class DependencyTests(unittest.TestCase):
         tunnel = flow.replace("192.0.2.1", "198.18.0.1")
         inbound = {"address": ["198.18.0.1/30"], "route_address": ["0.0.0.0/0"]}
         for cold in (False, True):
-            events = deque()
+            history = freedom.RouteHistory()
             snapshots = ["", rules, tunnel, tunnel] if cold else [flow, rules, flow, flow]
             snapshots += [flow.replace("sk:11", "sk:22").replace("lastrcv:10", "lastrcv:150000")]
             with self.subTest(cold=cold), patch("freedom.shutil.which", side_effect=lambda name, **_: name), \
@@ -727,10 +799,10 @@ class DependencyTests(unittest.TestCase):
                 def learned():
                     return [call.args[0] for call in run.call_args_list if "uidrange" in call.args[0]]
 
-                with freedom.preserve_linux_tcp(inbound, events) as prune:
+                with freedom.preserve_linux_tcp(inbound, history) as prune:
                     self.assertEqual(bool(learned()), not cold)
                     if cold:
-                        events.append((ip_address("8.8.8.8"), 443))
+                        history.record(freedom.TLSTransfer((ip_address("8.8.8.8"), 443), 4095, 8192), 0.1, 0)
                     clock.return_value = 3
                     prune()
                     self.assertEqual(len(learned()), 1)
@@ -746,6 +818,29 @@ class DependencyTests(unittest.TestCase):
                 commands = [c.args[0] for c in run.call_args_list]
                 self.assertCountEqual([cmd[4:] for cmd in commands if cmd[3] == "add"],
                                       [cmd[4:] for cmd in commands if cmd[3] == "del"])
+
+    def test_linux_only_promotes_the_live_socket_after_recovering_from_missing_samples(self):
+        rules = b'[{"priority":32766,"table":"254"}]'
+        flow = "0 0 198.18.0.1:51111 8.8.8.8:443 uid:42 sk:11 bytes_acked:4096 bytes_received:8192 lastrcv:10"
+        sibling = flow.replace("51111", "51112").replace("sk:11", "sk:12")
+        inbound = {"address": ["198.18.0.1/30"], "route_address": ["0.0.0.0/0"]}
+        history = freedom.RouteHistory()
+        transfer = freedom.TLSTransfer((ip_address("8.8.8.8"), 443), 4095, 8192)
+        samples = ["", rules, OSError(), flow.replace("4096", "300"), flow + "\n" + sibling, flow,
+                   flow.replace("sk:11", "sk:13"), sibling, sibling]
+        with patch("freedom.shutil.which", side_effect=lambda name, **_: name), \
+                patch("freedom.subprocess.check_output", side_effect=samples), \
+                patch("freedom.subprocess.run", return_value=Mock(returncode=0)) as run, \
+                patch("freedom.monotonic", return_value=0) as clock:
+            with freedom.preserve_linux_tcp(inbound, history) as prune:
+                history.record(transfer, 0.1, 0)
+                for at, actions in ((3, []), (6, []), (9, []), (12, ["add"]), (25, ["add", "del"]),
+                                    (28, ["add", "del"]), (3628, ["add", "del"])):
+                    clock.return_value = at
+                    prune()
+                    self.assertEqual([call.args[0][3] for call in run.call_args_list
+                                      if "uidrange" in call.args[0]], actions)
+                self.assertEqual(transfer.socket_id[1], "sk:11")
 
     def test_linux_preserves_only_established_tcp_flows_and_drops_reused_tuples(self):
         snapshot = ("0 0 192.0.2.2:49821 198.51.100.9:443 uid:1000 ino:1 sk:11\n"

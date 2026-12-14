@@ -1,6 +1,6 @@
 # Freedom
 
-Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. Freedom can retry a complete ClientHello with TLS record fragmentation after two seconds without a response or 1.5 seconds without progress on a partial response. Freedom keeps listening for the direct response and gives a silent direct attempt up to 11 seconds before trying a relay for a public destination. Freedom sends later client data once through the selected connection.
+Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. System routing covers outbound IPv4 traffic and adds IPv6 when the system already has an outbound IPv6 route. Freedom starts with an intact TLS ClientHello. It can retry a complete ClientHello with TLS record fragmentation while still listening for the direct response. Freedom sends later client data once through the selected connection.
 
 Automatic and direct modes forward QUIC. In explicit `records` and `packets` modes, Freedom rejects QUIC on UDP port 443 so browsers can fall back to HTTPS over TCP.
 
@@ -32,15 +32,19 @@ Install Python 3.8 or newer and run the script from an interactive terminal.
 
 The default mode requests administrator privileges and runs in the foreground. Press `Ctrl+C` in the running terminal to stop the backend and restore routing.
 
-Freedom keeps private, shared, link-local, and local multicast destinations on the system route. It also preserves specific routes present when it starts, including routes installed by a VPN. Existing DNS settings remain in use. Restart Freedom after connecting a VPN that adds new routes. [sing-box TUN documentation](https://sing-box.sagernet.org/configuration/inbound/tun/)
+Freedom keeps private, shared, link-local, and local multicast destinations on the system route. It also preserves specific routes present when it starts, including routes installed by a VPN. Existing DNS settings remain in use. [sing-box TUN documentation](https://sing-box.sagernet.org/configuration/inbound/tun/)
 
 ### Automatic direct routes
 
 Run Freedom without options. No host list is required. Freedom uses local connection metadata and keeps learned routes only for the current run. It does not send extra requests to test destinations.
 
-On Linux, Freedom keeps established TCP sockets on the system path as the tunnel starts. With `ip` and `ss` available, it also learns from recent two-way traffic on public TCP connections. For a new TLS destination, Freedom waits for an intact direct handshake and traffic in both directions. Matching new connections from the same user to the same IP and TCP port can then use the system route. Existing tunnel sessions stay in the tunnel. After two minutes without received data, or once the last matching socket closes, a brief reconnect window ends and new connections return to automatic selection. New outbound connections follow the kernel's routing policy when the routing mark is available.
+Freedom checks system routes about every five seconds. A change of gateway, interface or route clears recent latency estimates. Learned services need fresh traffic in both directions before they qualify again. Newly detected system destinations use direct TLS. A temporary failure to read the route table keeps the last known state. Restart Freedom to change the initial TUN exclusions or enable IPv6 if it was unavailable at startup.
 
-On macOS and Windows, Freedom checks for repeated established TCP connections to the same service at startup. macOS also checks transferred bytes. Windows requires the same owning process. These exclusions cover the entire IP address for the current run. Restart Freedom to refresh them after a network change.
+A new destination gets two seconds before a parallel attempt and up to 11 seconds of silence before relay fallback. Successful direct exchanges adjust those budgets per IP and TCP port to 0.4–3.5 seconds and 3–11 seconds, respectively. Samples expire after two minutes. A partial TLS response gets 1.5 seconds to make progress.
+
+On Linux, Freedom keeps established TCP sockets on the system path as the tunnel starts. With `ip` and `ss` available, it also learns from recent two-way traffic on public TCP connections. It matches a live direct TLS stream to a unique tunnel socket using byte counts, then tracks that socket by its tuple and kernel cookie. Ambiguous or incomplete observations can be checked again while the stream remains open. New connections from the same user to the same IP and TCP port can use the system route. Existing tunnel sessions stay in the tunnel. A ten-second reconnect window follows the last healthy observation.
+
+On macOS and Windows, Freedom checks for repeated established TCP connections to the same service at startup. macOS also checks transferred bytes. Windows requires the same owning process. These startup exclusions cover the entire IP address for the current run. During the run, Freedom updates a temporary [sing-box rule set](https://sing-box.sagernet.org/en/docs/configuration/rule-set/) for live, active direct TLS streams. New TCP connections to the same IP and port can use the direct outbound inside the tunnel. The rule is withdrawn when the stream ends, goes idle for two minutes or conflicts with an active fallback stream. Existing connections keep their selected path.
 
 Different sites can share an IP address and port. A native route can therefore affect other sites on the same endpoint. Connections opened through the TUN can reconnect after Freedom stops.
 
@@ -86,3 +90,13 @@ Use `--relay-proxy URL` to select a trusted HTTPS CONNECT proxy with a valid cer
 GitHub Actions uses native Linux, macOS, and Windows runners to check dependency setup, HTTP and HTTPS proxying, IPv4 and IPv6 TUN routing, TLS relay fallback, UDP forwarding, and route cleanup.
 
 The release workflow builds and tests each standalone archive on its target OS and CPU. A manual run can also check the generated relay against public HTTPS URLs supplied for that run. Pushing a `v*` tag publishes the archives and their SHA-256 checksums.
+
+### Linux soak test
+
+Run the 24-hour test in an empty network namespace with the verified backend. It requires Linux, IPv6, TUN, iproute2, OpenSSL and permission to create network namespaces.
+
+```sh
+sudo unshare --net env FREEDOM_TEST_BACKEND=/absolute/path/to/sing-box python3 -B tests/soak.py
+```
+
+Two isolated namespaces exchange TLS data over a virtual link. The test holds IPv4 and IPv6 streams open, checks new connections under two user IDs, reconnects after deliberate closes and adds or removes a test route every 30 minutes. It reports resident memory and socket counts for Freedom and sing-box about once per minute. A completed run also checks that the original routing policy was restored.
