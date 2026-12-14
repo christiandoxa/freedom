@@ -29,9 +29,19 @@ def ip(*args):
     subprocess.run(["ip", *args], check=True, timeout=5)
 
 
+def check_network(*expected):
+    if os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net"):
+        raise RuntimeError("Use a new, isolated network namespace.")
+    # Some kernels create down, unnumbered tunnel devices even in a new namespace.
+    interfaces = json.loads(subprocess.check_output(["ip", "-j", "address", "show"], timeout=5))
+    configured = {row["ifname"] for row in interfaces
+                  if "UP" in row["flags"] or row.get("addr_info") or row["ifname"] == "lo"}
+    if configured != {"lo", *expected}:
+        raise RuntimeError("Unexpected network interface in the test namespace.")
+
+
 def isolated():
-    if [name for _, name in socket.if_nameindex()] != ["lo"] or os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net"):
-        raise RuntimeError("Use a new, empty network namespace.")
+    check_network()
     ip("link", "set", "lo", "up")
 
 
@@ -73,8 +83,7 @@ def serve(directory):
 
 
 def run_freedom():
-    if os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net") or set(dict(socket.if_nameindex()).values()) != {"lo", "client0"}:
-        raise RuntimeError("The test tunnel requires the isolated client network.")
+    check_network("client0")
     paths = set()
     routes = APP["existing_route_prefixes"](paths)
     assert routes is not None
@@ -134,6 +143,16 @@ def learned():
             if rule.get("priority") == APP["LINUX_PRESERVE_PRIORITY"] and rule.get("uid_start") == 65534]
 
 
+def tunnel_ready():
+    # A source guard references the routing table before the backend installs its routes.
+    for address, source in zip(TARGETS, TUN):
+        lookup = subprocess.run(["ip", "-j", "route", "get", address, "uid", "65534", "ipproto", "tcp",
+                                 "dport", str(PORT)], capture_output=True, timeout=3)
+        if lookup.returncode or not any(row.get("prefsrc") == source for row in json.loads(lookup.stdout)):
+            return False
+    return True
+
+
 def main(duration):
     isolated()
     print(json.dumps({"duration": duration, "sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest()}), flush=True)
@@ -155,7 +174,7 @@ def main(duration):
         worker = stack.enter_context(subprocess.Popen([*command, "freedom"], start_new_session=True))
         stack.callback(worker.terminate)
         until = monotonic() + 15
-        while not all(b"18443" in line for line in rules()):
+        while not tunnel_ready():
             assert worker.poll() is None and monotonic() < until, "TUN unavailable"
             sleep(0.2)
         with ExitStack() as active:

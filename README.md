@@ -95,6 +95,8 @@ The release workflow builds and tests each standalone archive on its target OS a
 
 Run the 24-hour test in an empty network namespace with the verified backend. It requires Linux, IPv6, TUN, iproute2, OpenSSL and permission to create network namespaces.
 
+For a Docker run, use a Linux container with networking set to `none`, a read-only filesystem, writable temporary storage and no host volumes. Package the test files and verified backend in the image. The test creates two nested network namespaces and checks both source addresses before starting its timer. It accepts inactive, unnumbered kernel interfaces and rejects unexpected interfaces that are up or have addresses.
+
 ```sh
 sudo unshare --net env FREEDOM_TEST_BACKEND=/absolute/path/to/sing-box python3 -B tests/soak.py
 ```
