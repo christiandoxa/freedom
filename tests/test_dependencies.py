@@ -1,6 +1,7 @@
 from argparse import ArgumentTypeError
+import asyncio
 from base64 import b64encode
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 import hashlib
 from http.client import HTTPConnection
 from ipaddress import ip_address, ip_network
@@ -8,13 +9,23 @@ from pathlib import Path
 import socket
 from ssl import MemoryBIO, PROTOCOL_TLS_CLIENT, SSLContext, SSLWantReadError, SSLCertVerificationError
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event, Thread
+from threading import Barrier, Event, Thread, active_count
 from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
 import freedom
+
+
+def read_bytes(stream, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.recv(size - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
 
 
 class DependencyTests(unittest.TestCase):
@@ -337,7 +348,7 @@ class DependencyTests(unittest.TestCase):
                     def receive():
                         with server:
                             server.settimeout(5)
-                            first = freedom.read_bytes(server, len(hello))
+                            first = read_bytes(server, len(hello))
                             if path == "relay":
                                 relay_started.set()
                             if refused:
@@ -349,7 +360,7 @@ class DependencyTests(unittest.TestCase):
                                 if wait_for_relay:
                                     self.assertTrue(relay_started.wait(timeout=5))
                                 server.sendall(server_response)
-                                later = freedom.read_bytes(server, len(client_data))
+                                later = read_bytes(server, len(client_data))
                                 server.sendall(later)
                             observed.append((path, first, later))
 
@@ -367,7 +378,7 @@ class DependencyTests(unittest.TestCase):
                     client.connect()
                     client.sock.sendall(hello + client_data)
                     expected = server_response + client_data
-                    self.assertEqual(freedom.read_bytes(client.sock, len(expected)), expected)
+                    self.assertEqual(read_bytes(client.sock, len(expected)), expected)
                     for worker in workers:
                         worker.join(timeout=5)
                     expected_paths = [(path, hello, b"") for path in routes[:routes.index(wanted)]]
@@ -377,6 +388,63 @@ class DependencyTests(unittest.TestCase):
                         expected_paths.extend((path, hello, b"") for path in ("fragmented", "relay"))
                     expected_paths.append((wanted, hello, client_data))
                     self.assertCountEqual(observed, expected_paths)
+
+    def test_established_tls_connections_share_workers_and_preserve_buffered_data(self):
+        hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+        payload = bytes(range(256)) * 128
+        response = b"HTTP/1.0 200 Connection established\r\n\r\nready"
+        origins = []
+        clients = []
+
+        def connect(*_):
+            upstream, peer = socket.socketpair()
+            peer.settimeout(5)
+            origins.append(peer)
+            peer.sendall(b"ready")
+            return Mock(sock=upstream, close=upstream.close)
+
+        with patch.object(freedom.TLSFallbackHandler, "connect_egress", connect), \
+                ExitStack() as sockets, ExitStack() as service:
+            port, _, secret = service.enter_context(freedom.adaptive_tls_listener())
+            auth = b64encode(f"freedom:{secret}".encode()).decode()
+            request = f"CONNECT 192.0.2.1:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n".encode()
+            baseline = active_count()
+            for _ in range(16):
+                client = sockets.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+                clients.append(client)
+                client.sendall(request + hello + payload)
+                self.assertEqual(read_bytes(client, len(response)), response)
+                peer = sockets.enter_context(origins[-1])
+                self.assertEqual(read_bytes(peer, len(hello) + len(payload)), hello + payload)
+            for client, peer in zip(clients, origins):
+                peer.sendall(b"ping")
+                self.assertEqual(read_bytes(client, 4), b"ping")
+                client.sendall(b"pong")
+                self.assertEqual(read_bytes(peer, 4), b"pong")
+            self.assertLessEqual(active_count(), baseline + 4)
+            service.close()
+            for peer in clients + origins:
+                self.assertEqual(peer.recv(1), b"")
+
+    def test_only_half_closed_streams_expire_and_active_downloads_keep_draining(self):
+        left, client = socket.socketpair()
+        right, peer = socket.socketpair()
+        with left, client, right, peer, patch("freedom.HALF_CLOSE_IDLE_TIMEOUT", 0.4):
+            client.settimeout(3)
+            peer.settimeout(3)
+            worker = Thread(target=asyncio.run, args=(freedom.forward_streams(left, right),), daemon=True)
+            worker.start()
+            sleep(0.5)
+            client.sendall(b"request")
+            client.shutdown(socket.SHUT_WR)
+            self.assertEqual(read_bytes(peer, 8), b"request")
+            for _ in range(6):
+                sleep(0.1)
+                peer.sendall(b"data")
+                self.assertEqual(read_bytes(client, 4), b"data")
+            self.assertEqual(client.recv(1), b"")
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
 
     def test_silent_direct_tls_starts_a_fragmented_attempt_and_can_still_win(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
@@ -400,11 +468,11 @@ class DependencyTests(unittest.TestCase):
             client.connect()
             client.sock.sendall(hello)
             origin.settimeout(2)
-            self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
+            self.assertEqual(read_bytes(origin, len(hello)), hello)
             self.assertFalse(backup_started.wait(1.8))
             self.assertTrue(backup_started.wait(1.5))
             origin.sendall(response)
-            self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
+            self.assertEqual(read_bytes(client.sock, len(response)), response)
             self.assertEqual(paths, ["fragmented"])
 
     def test_partial_tls_record_can_finish_or_lose_to_another_path(self):
@@ -469,11 +537,11 @@ class DependencyTests(unittest.TestCase):
                     client.sock.sendall(hello)
                     origin.settimeout(5)
                     try:
-                        self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
+                        self.assertEqual(read_bytes(origin, len(hello)), hello)
                         self.assertTrue(backup_started.wait(timeout=6))
                         origin.sendall(response)
                         client.sock.settimeout(1)
-                        self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
+                        self.assertEqual(read_bytes(client.sock, len(response)), response)
                     finally:
                         release_backup.set()
                     if delayed_path != "lookup":
@@ -505,9 +573,9 @@ class DependencyTests(unittest.TestCase):
             try:
                 self.assertTrue(fragmented_started.wait(timeout=3))
                 origin.settimeout(2.5)
-                self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
+                self.assertEqual(read_bytes(origin, len(hello)), hello)
                 origin.sendall(response)
-                self.assertEqual(freedom.read_bytes(client.sock, len(response)), response)
+                self.assertEqual(read_bytes(client.sock, len(response)), response)
             finally:
                 release_fragmented.set()
 
@@ -523,7 +591,7 @@ class DependencyTests(unittest.TestCase):
                 client.set_tunnel("8.8.8.8", 443, headers={"Proxy-Authorization": f"Basic {auth}"})
                 client.connect()
                 client.sock.sendall(hello)
-                self.assertEqual(freedom.read_bytes(origin, len(hello)), hello)
+                self.assertEqual(read_bytes(origin, len(hello)), hello)
             self.assertEqual(origin.recv(1), b"")
             dial.assert_called_once()
 

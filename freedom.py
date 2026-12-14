@@ -2,6 +2,7 @@
 """Temporarily route outbound traffic on Linux, macOS, or Windows."""
 
 import argparse
+import asyncio
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
@@ -71,6 +72,7 @@ DOWNLOAD_LIMIT = 80 * 1024 * 1024
 PORT = 18443
 DIRECT_TLS_TIMEOUT = 11
 SILENT_TLS_FALLBACK_DELAY = 2
+HALF_CLOSE_IDLE_TIMEOUT = 120
 RELAY_HEALTH_INTERVAL = 5
 RELAY_RECOVERY_TIMEOUT = 60
 LINUX_ROUTE_TABLE = 18443
@@ -624,25 +626,15 @@ def sing_box_config(proxy_only, tls_mode="records", system_routes=(), *, relay=N
     return config
 
 
-def read_bytes(stream, size):
-    data = bytearray()
-    while len(data) < size:
-        chunk = stream.recv(size - len(data))
-        if not chunk:
-            break
-        data.extend(chunk)
-    return bytes(data)
-
-
 def read_tls_start(stream):
-    header = read_bytes(stream, 5)
+    header = stream.read(5)
     if len(header) != 5 or header[:2] != b"\x16\x03":
         return header, False
     length = int.from_bytes(header[3:5], "big")
     if not 4 <= length <= 16384:
         return header, False
-    payload = read_bytes(stream, length)
-    # Retry only a complete ClientHello by itself, leaving any early data unread.
+    payload = stream.read(length)
+    # Retry only a complete ClientHello by itself, keeping early data out of retries.
     replayable = len(payload) == length and payload[0] == 1 and int.from_bytes(payload[1:4], "big") == length - 4
     return header + payload, replayable
 
@@ -731,17 +723,40 @@ def first_response(streams, client, timeout, *, wait_when_empty=False, dial_read
     return None, b""
 
 
-def forward_stream(source, destination):
-    try:
-        while data := source.recv(65536):
-            destination.sendall(data)
-    except OSError:
-        for stream in (source, destination):
-            with suppress(OSError):
-                stream.shutdown(socket.SHUT_RDWR)
-    else:
-        with suppress(OSError):
-            destination.shutdown(socket.SHUT_WR)
+async def forward_streams(client, upstream):
+    loop = asyncio.get_running_loop()
+    progress = loop.time()
+
+    async def copy(source, destination):
+        nonlocal progress
+        while data := await loop.sock_recv(source, 65536):
+            await loop.sock_sendall(destination, data)
+            progress = loop.time()
+            # A busy loopback socket can remain readable and writable indefinitely.
+            await asyncio.sleep(0)
+        destination.shutdown(socket.SHUT_WR)
+
+    with client, upstream:
+        client.setblocking(False)
+        upstream.setblocking(False)
+        tasks = [asyncio.create_task(copy(client, upstream)), asyncio.create_task(copy(upstream, client))]
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            # After FIN, allow the other side to drain as long as it keeps making progress.
+            progress = loop.time()
+            while pending:
+                remaining = progress + HALF_CLOSE_IDLE_TIMEOUT - loop.time()
+                if remaining <= 0:
+                    break
+                _, pending = await asyncio.wait(pending, timeout=remaining)
+        except OSError:
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def relay_address(host, excluded_routes):
@@ -787,8 +802,8 @@ def relay_destination(host, hello, ipv4_only, excluded_routes):
 
 
 class TLSFallbackHandler(BaseHTTPRequestHandler):
-    rbufsize = 0
     timeout = 12
+    disable_nagle_algorithm = True
 
     def log_message(self, *_):
         pass
@@ -899,7 +914,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             with ExitStack() as connections:
                 self.send_response_only(200, "Connection established")
                 self.end_headers()
-                hello, replayable = read_tls_start(self.connection)
+                hello, replayable = read_tls_start(self.rfile)
                 if not hello:
                     return
                 candidates = {}
@@ -929,19 +944,48 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 for candidate in candidates:
                     if candidate is not selected:
                         candidate.close()
-                self.connection.settimeout(None)
-                selected.settimeout(None)
                 self.connection.sendall(response)
-                download = Thread(target=forward_stream, args=(selected, self.connection), daemon=True)
-                download.start()
-                forward_stream(self.connection, selected)
-                download.join()
+                # Drain any bytes buffered past ClientHello once, only to the winner.
+                self.connection.setblocking(False)
+                if early := self.rfile.read1():
+                    selected.sendall(early)
+                self.server.forward(self.connection, selected)
         except OSError:
             return
 
 
 class TLSFallbackServer(ThreadingHTTPServer):
     request_queue_size = socket.SOMAXCONN
+
+    async def serve(self):
+        self.loop = asyncio.get_running_loop()
+        self.handoff = Lock()
+        self.streams = set()
+
+        def accept():
+            try:
+                self.serve_forever(0.2)
+            finally:
+                # Queue the end of the accept loop after the last socket handoff.
+                with self.handoff:
+                    self.loop = None
+
+        await self.loop.run_in_executor(None, accept)
+
+    def forward(self, client, upstream):
+        def start():
+            task = asyncio.create_task(forward_streams(incoming, outgoing))
+            self.streams.add(task)
+            task.add_done_callback(self.streams.discard)
+
+        # Transfer ownership before the HTTP handler closes its request and tunnel.
+        with self.handoff, ExitStack() as sockets:
+            if self.loop is None:
+                return
+            incoming = sockets.enter_context(socket.socket(fileno=client.detach()))
+            outgoing = sockets.enter_context(socket.socket(fileno=upstream.detach()))
+            self.loop.call_soon_threadsafe(start)
+            sockets.pop_all()
 
 
 @contextmanager
@@ -962,7 +1006,7 @@ def adaptive_tls_listener(relay=None, system_routes=()):
         server.authorization = b"Basic " + b64encode(f"freedom:{server.secret}".encode("ascii"))
         server.relay = relay
         server.excluded_routes = tuple(map(ip_network, (*LOCAL_NETWORKS, *system_routes)))
-        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+        thread = Thread(target=asyncio.run, args=(server.serve(),), daemon=True)
         thread.start()
         try:
             yield server.server_port, server.egress_port, server.secret

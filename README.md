@@ -4,6 +4,8 @@ Freedom uses a temporary sing-box TUN interface on Linux, macOS, and Windows. Sy
 
 Automatic and direct modes forward QUIC. In explicit `records` and `packets` modes, Freedom rejects QUIC on UDP port 443 so browsers can fall back to HTTPS over TCP.
 
+In automatic mode, established TLS connections share one event loop. A slow receiver applies backpressure to its own data stream. Freedom leaves idle sessions open while both directions are connected. Once one side ends its stream, Freedom allows the other side to finish and releases the connection after two minutes without forwarding progress. Applications still need to reconnect if the underlying network connection breaks.
+
 ## Standalone releases
 
 Download the archive for your OS and CPU from [GitHub Releases](https://github.com/christiandoxa/freedom/releases) and extract the entire `freedom` folder. Each archive includes Python, its libraries, and the verified Tor Expert Bundle used by the built-in relay.
