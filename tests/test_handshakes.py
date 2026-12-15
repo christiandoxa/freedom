@@ -64,14 +64,16 @@ class HandshakeTests(unittest.TestCase):
         self.answer(self.accept_direct(8443))
         self.check_reply(client)
 
-    def recovering_clients(self, counts):
+    def recovering_clients(self, counts, leads=None):
         clients = []
         for port, count in enumerate(counts, 440):
             for path in ("direct", "fragmented"):
                 key = (ip_address("192.0.2.1"), port), path
                 self.history.failures[key] = (2, monotonic() + 30, 0, None)
             clients.append(self.client(port))
-            self.accept_direct(port)
+            stream = self.accept_direct(port)
+            if leads is not None:
+                leads.append(stream)
             clients.extend(self.client(port) for _ in range(count - 1))
         self.assertEqual(self.history.handshakes, sum(counts))
         return clients
@@ -98,6 +100,94 @@ class HandshakeTests(unittest.TestCase):
 
     def test_three_recovering_destinations_leave_room_for_new_connections(self):
         self.check_recovery(16, 16, 16)
+
+    def test_recovery_waiters_release_slots_for_healthy_connections(self):
+        for capacity in (4, 8, 24, 48):
+            with self.subTest(capacity=capacity):
+                self.history.capacity = capacity
+                self.history.events.clear()
+                counts = [2] if capacity == 4 else [capacity // 4] * 3
+                counts += [1] * (capacity - sum(counts))
+                clients = self.recovering_clients(counts)
+                with self.history.lock:
+                    self.assertTrue(self.history.lock.wait_for(
+                        lambda: self.history.events["recovery_waits"] == capacity - len(counts), timeout=1))
+                    self.assertEqual(sum(self.history.handshake_load.values()), len(counts))
+                    self.assertEqual(self.history.direct_workers(), len(counts))
+                self.check_fresh_connection()
+                self.assertEqual(len(self.history.probes), len(counts))
+                self.close_pending(clients)
+
+    def test_recovery_checks_leave_the_last_quarter_for_healthy_connections(self):
+        for capacity in (4, 8, 24, 48):
+            with self.subTest(capacity=capacity):
+                self.history.capacity = capacity
+                spare = capacity // 4
+                clients = self.recovering_clients([1] * (capacity - spare))
+                key = (ip_address("192.0.2.1"), 600), "direct"
+                self.history.failures[key] = (2, monotonic() - 1, 0, None)
+                extra = self.client(600)
+                healthy, streams = [], []
+                for port in range(700, 700 + spare):
+                    healthy.append(self.client(port))
+                    streams.append(self.accept_direct(port))
+                self.assertEqual(self.history.direct_workers(), capacity)
+                self.assertNotIn(key, self.history.probes)
+                for stream, client in zip(streams, healthy):
+                    self.answer(stream)
+                    self.check_reply(client)
+                clients[0].close()
+                self.answer(self.accept_direct(600))
+                self.check_reply(extra)
+                self.close_pending(clients)
+
+    def test_recovery_wait_resumes_only_when_a_slot_is_free(self):
+        self.history.capacity = 8
+        leads = []
+        clients = self.recovering_clients([2], leads)
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(
+                lambda: self.history.events["recovery_waits"] == 1, timeout=1))
+        for port in range(500, 504):
+            clients.append(self.client(port))
+            self.accept_direct(port)
+        with self.history.lock:
+            self.history.capacity = 4
+        self.answer(leads[0])
+        self.check_reply(clients[0])
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(lambda: self.history.handshakes == 5, timeout=1))
+            self.assertEqual(sum(self.history.handshake_load.values()), 4)
+        clients[2].close()
+        self.answer(self.accept_direct(440))
+        self.check_reply(clients[1])
+        self.close_pending(clients)
+        self.assertGreater(self.history.events["max_recovery_ms"], 0)
+        self.assertGreaterEqual(self.history.events["max_queue_ms"], self.history.events["max_recovery_ms"])
+
+    def test_cancelled_wait_preserves_the_active_recovery_slot(self):
+        clients = self.recovering_clients([2])
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(
+                lambda: self.history.events["recovery_waits"] == 1, timeout=1))
+        clients[1].close()
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(lambda: self.history.handshakes == 1, timeout=1))
+            self.assertEqual(sum(self.history.handshake_load.values()), 1)
+            self.assertIn("max_recovery_ms", self.history.events)
+            self.assertEqual(len(self.history.probes), 1)
+        self.close_pending(clients)
+
+    def test_saturated_recovery_queues_leave_intake_during_a_capacity_drop(self):
+        clients = self.recovering_clients([36] * 4)
+        with self.assertRaisesRegex(OSError, "503"):
+            self.client(440)
+        self.apply_pressure()
+        self.assertEqual(self.history.capacity, 24)
+        self.check_fresh_connection()
+        self.assertEqual(self.history.events["queue_overflows"], 1)
+        self.assertFalse(self.history.events["accept_waits"])
+        self.close_pending(clients)
 
     def test_healthy_burst_runs_in_parallel_during_recovery(self):
         slow = self.recovering_clients([36])
@@ -213,7 +303,7 @@ class HandshakeTests(unittest.TestCase):
 
     def test_queue_limits_reject_only_excess_waiters(self):
         self.history.capacity = 8
-        # Two active per recovering peer. Hit the peer limit and the shared limit.
+        # One check and one recovery waiter per peer. Hit the peer limit and the shared limit.
         for counts, port in (([24], 440), ([16, 12], 441)):
             clients = self.recovering_clients(counts)
             with self.assertRaisesRegex(OSError, "503"):

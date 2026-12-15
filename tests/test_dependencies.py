@@ -788,6 +788,9 @@ class DependencyTests(unittest.TestCase):
                 history.finish(ticket, True)
         self.assertFalse(history.active)
         self.assertEqual(history.events["early_probes"], 1)
+        self.assertEqual(history.events["recovery_waits"], 15)
+        self.assertGreaterEqual(history.events["max_recovery_ms"], 700)
+        self.assertEqual(history.events["max_queue_ms"], history.events["max_recovery_ms"])
 
     def test_recovery_wait_tracks_latency_and_loss_with_a_ceiling(self):
         endpoint = ip_address("192.0.2.1"), 443

@@ -640,21 +640,26 @@ class RouteHistory:
         # Reserve the last quarter for destinations with little or no usage.
         return total < limit - limit // 4 or own < max(1, limit // 16)
 
-    def handshake_available(self, total, own, endpoint):
+    def handshake_available(self, total, own, endpoint, parked=0):
         if total >= self.capacity:
             return False
+        reserve = self.capacity // 4
+        key = endpoint, "direct"
+        if total >= self.capacity - reserve or total + parked >= self.capacity:
+            # Limit recovery across peers, including clients already waiting on a check.
+            failure = self.failures.get(key)
+            if key in self.probes or (failure and failure[0] >= 2 and monotonic() - failure[1] < 120):
+                return False
         if not own:
             return True
-        reserve = self.capacity // 4
         # Even the smallest pool must let a second client try a usable path
         # while the first client owns the recovery check.
-        recovering = (endpoint, "direct") in self.probes
-        if recovering and own >= max(2, reserve):
+        if key in self.probes and own >= max(2, reserve):
             return False
         if total < self.capacity - reserve:
             return True
         # Lend spare slots to small bursts, keeping the last few for unseen peers.
-        return not recovering and own < reserve and total < self.capacity - max(1, reserve // 4)
+        return own < reserve and total < self.capacity - max(1, reserve // 4)
 
     def direct_workers(self):
         return sum(count for (_, direct), count in self.dialing.items() if direct)
@@ -675,7 +680,13 @@ class RouteHistory:
                 return False
             self.lock.wait_for(ready, timeout=min(0.05, remaining))
 
-    def admit(self, endpoint, path, generation, *, recover=False, deadline=None, check_client=None):
+    def record_wait(self, started, *, recovery=False):
+        elapsed = int((monotonic() - started) * 1000)
+        self.events["max_queue_ms"] = max(self.events["max_queue_ms"], elapsed)
+        if recovery:
+            self.events["max_recovery_ms"] = max(self.events["max_recovery_ms"], elapsed)
+
+    def admit(self, endpoint, path, generation, *, recover=False, deadline=None, wait_for_recovery=None):
         with self.lock:
             key = endpoint, path
             now = monotonic()
@@ -686,7 +697,17 @@ class RouteHistory:
                 wait = min(3.5, wait + (0.5 if now < self.loss_until else 0))
                 if deadline is not None:
                     wait = min(wait, deadline - now)
-                self.wait_for_client(check_client, lambda: key not in self.probes or generation != self.generation, wait)
+
+                def ready():
+                    return key not in self.probes or generation != self.generation
+
+                self.events["recovery_waits"] += 1
+                try:
+                    resume = wait_for_recovery or self.lock.wait_for
+                    if not resume(ready, timeout=wait):
+                        return None
+                finally:
+                    self.record_wait(now, recovery=True)
                 now = monotonic()
             if deadline is not None and now >= deadline:
                 return None
@@ -1468,6 +1489,23 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
     def check_client(self):
         return check_tls_client(self.connection, self.rfile, self.early)
 
+    def wait_for_recovery(self, ready, timeout):
+        # Called with the history lock held. A waiter owns no dial or active handshake slot.
+        server, request = self.server, self.connection
+        peer = server.peers[request]
+        server.parked[request] = peer
+        server.free_slot(peer)
+        server.history.lock.notify_all()
+
+        def available():
+            return server.loop is None or (ready() and server.peer_available(peer))
+
+        if not server.history.wait_for_client(self.check_client, available, timeout) or server.loop is None:
+            return False
+        del server.parked[request]
+        server.load[peer] += 1
+        return True
+
     def cancel_dials(self):
         with self.dial_lock:
             opening, self.opening = self.opening, None
@@ -1533,7 +1571,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 if path in attempts:
                     history.finish(attempts.pop(path)[0], False)
                 ticket = history.admit(endpoint, path, generation, recover=recover_by is not None,
-                                       deadline=recover_by, check_client=self.check_client)
+                                       deadline=recover_by, wait_for_recovery=self.wait_for_recovery)
                 if ticket is None:
                     return None
                 attempts[path] = ticket, None
@@ -1725,10 +1763,6 @@ class TLSFallbackServer(ThreadingHTTPServer):
     def reader_reserve(self):
         return min(HANDSHAKE_LIMIT, 2 * self.history.capacity)
 
-    def record_wait(self, started):
-        events = self.history.events
-        events["max_queue_ms"] = max(events["max_queue_ms"], int((monotonic() - started) * 1000))
-
     def get_request(self):
         # Leave bursts in the listen queue while still letting serve_forever notice shutdown.
         history = self.history
@@ -1740,17 +1774,17 @@ class TLSFallbackServer(ThreadingHTTPServer):
                 reserve = self.reader_reserve()
                 readers = reserve + history.capacity // 4
                 # The previous queue can still be draining after a capacity reduction.
-                return reading < readers and history.handshakes < readers + history.capacity + reserve
+                return reading < readers and history.handshakes < readers + 2 * reserve
 
             if not available():
                 if self.accept_wait_since is None:
                     self.accept_wait_since = monotonic()
                     history.events["accept_waits"] += 1
                 if not history.lock.wait_for(available, timeout=0.1):
-                    self.record_wait(self.accept_wait_since)
+                    history.record_wait(self.accept_wait_since)
                     raise BlockingIOError
             if self.accept_wait_since is not None:
-                self.record_wait(self.accept_wait_since)
+                history.record_wait(self.accept_wait_since)
                 self.accept_wait_since = None
             history.handshakes += 1
         try:
@@ -1759,26 +1793,32 @@ class TLSFallbackServer(ThreadingHTTPServer):
             self.release_handshake()
             raise
 
-    def read_handshake(self, handler, endpoint):
-        history, request = self.history, handler.connection
+    def peer_available(self, endpoint):
+        history = self.history
+        active = len(self.peers) - len(self.waiting) - len(self.parked)
 
         def eligible(peer):
-            active = len(self.peers) - len(self.waiting)
-            return (history.handshake_available(active, self.load[peer], peer)
+            own = self.load[peer]
+            # Keep the per-peer limit while its clients share the same recovery result.
+            if (peer, "direct") in history.probes:
+                own += sum(other == peer for other in self.parked.values())
+            return (history.handshake_available(active, own, peer, len(self.parked))
                     and history.direct_available(peer))
 
-        def peer_available():
-            if not eligible(endpoint):
-                return False
-            # Lend idle shares, then favor the least busy destinations with a complete hello.
-            own = self.load[endpoint]
-            return not own or not any(other and self.load[other] < own and eligible(other)
-                                      for other in self.waiting.values())
+        if not eligible(endpoint):
+            return False
+        # Lend idle shares, then favor the least busy destinations with a complete hello.
+        own = self.load[endpoint]
+        return not own or not any(other and self.load[other] < own and eligible(other)
+                                  for other in self.waiting.values())
 
+    def read_handshake(self, handler, endpoint):
+        history, request = self.history, handler.connection
         with history.lock:
             limit = history.capacity + self.reader_reserve()
-            overflow = not peer_available() and (len(self.waiting) >= limit
-                                                 or sum(peer == endpoint for peer in self.peers.values()) >= limit)
+            overflow = not self.peer_available(endpoint) and (
+                len(self.waiting) >= limit or len(self.peers) >= limit + history.capacity
+                or sum(peer == endpoint for peer in self.peers.values()) >= limit)
             if overflow:
                 history.events["queue_overflows"] += 1
             else:
@@ -1797,9 +1837,9 @@ class TLSFallbackServer(ThreadingHTTPServer):
             self.waiting[request] = endpoint
             if self.accept_wait_since is not None:
                 history.lock.notify_all()
-            if not peer_available():
+            if not self.peer_available(endpoint):
                 def available():
-                    return self.loop is None or peer_available()
+                    return self.loop is None or self.peer_available(endpoint)
 
                 check = handler.check_client if replayable else None
                 started = monotonic()
@@ -1808,20 +1848,24 @@ class TLSFallbackServer(ThreadingHTTPServer):
                         history.events["queue_timeouts"] += 1
                         raise TimeoutError
                 finally:
-                    self.record_wait(started)
+                    history.record_wait(started)
             if self.loop is None:
                 raise ConnectionAbortedError
             del self.waiting[request]
             self.load[endpoint] += 1
         return hello, replayable
 
+    def free_slot(self, endpoint):
+        self.load[endpoint] -= 1
+        if not self.load[endpoint]:
+            del self.load[endpoint]
+
     def release_handshake(self, request=None):
         with self.history.lock:
             endpoint = self.peers.pop(request, None)
-            if endpoint is not None and request not in self.waiting:
-                self.load[endpoint] -= 1
-                if not self.load[endpoint]:
-                    del self.load[endpoint]
+            if endpoint is not None and request not in self.waiting and request not in self.parked:
+                self.free_slot(endpoint)
+            self.parked.pop(request, None)
             self.waiting.pop(request, None)
             self.history.handshakes -= 1
             self.history.lock.notify_all()
@@ -1839,6 +1883,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
         self.peers = {}
         self.load = self.history.handshake_load
         self.waiting = {}
+        self.parked = {}
 
         def accept():
             try:
