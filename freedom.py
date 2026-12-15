@@ -641,9 +641,10 @@ class RouteHistory:
         if not own:
             return True
         reserve = self.capacity // 4
-        # Clients sharing one recovery check do not need the entire shared pool.
+        # Even the smallest pool must let a second client try a usable path
+        # while the first client owns the recovery check.
         recovering = (endpoint, "direct") in self.probes
-        if recovering and own >= max(1, reserve):
+        if recovering and own >= max(2, reserve):
             return False
         if total < self.capacity - reserve:
             return True
@@ -931,11 +932,22 @@ def preserve_linux_tcp(inbound, history=None):
                 sample_generation = history.generation
         with suppress(OSError, subprocess.SubprocessError):
             peers = {}
-            connections = linux_tcp_connections(ss, peers if learned or transfers else None)
-            for flow, (cookie, target) in list(active.items()):
-                if connections.get(flow) != cookie and change(flow[0].version, "del", flow, target):
-                    del active[flow]
+            connections = linux_tcp_connections(ss, peers if history is not None else None)
             conflicts = {transfer.endpoint for transfer in transfers if not transfer.direct or transfer.stalled}
+            for flow, (cookie, target, baseline) in list(active.items()):
+                if connections.get(flow) != cookie:
+                    if change(flow[0].version, "del", flow, target):
+                        del active[flow]
+                    continue
+                # A preserved socket can resume after its service preference expires.
+                # Require both counters to advance on the same socket and route.
+                sample = peers.get(flow)
+                if (sample is None or baseline is None or sample[0] != baseline[0]
+                        or generation != sample_generation or flow[2:] in conflicts or sample[0] in learned):
+                    active[flow] = cookie, target, sample
+                elif (sample[1] and flow[0] not in tun_sources and generation == history.generation
+                      and all(new > old for new, old in zip(sample[2], baseline[2]))):
+                    learn(sample[0], target)
             for peer, (target, _) in list(learned.items()):
                 if generation != sample_generation or peer[1:] in conflicts:
                     learned[peer] = target, 0
@@ -966,7 +978,7 @@ def preserve_linux_tcp(inbound, history=None):
                     elif now >= expires and flow not in active:
                         # Keep idle native sockets working as new attempts return to automatic routing.
                         if change(flow[0].version, "add", flow, target):
-                            active[flow] = connections[flow], target
+                            active[flow] = connections[flow], target, peers[flow]
                         else:
                             learned[peer] = target, now + DIRECT_RECONNECT_GRACE
             for peer, (target, expires) in list(learned.items()):
@@ -1019,7 +1031,7 @@ def preserve_linux_tcp(inbound, history=None):
                         if remote.version != family or not any(remote in network for network in networks):
                             continue
                         if not any(remote in network for network in excluded) and change(family, "add", flow, target):
-                            active[flow] = (cookie, target)
+                            active[flow] = cookie, target, peers.get(flow)
                             peer, healthy, _ = peers.get(flow, (None, False, None))
                             if healthy:
                                 learn(peer, target)
@@ -1027,7 +1039,7 @@ def preserve_linux_tcp(inbound, history=None):
     finally:
         for peer, (target, _) in learned.items():
             change(peer[1].version, "del", peer, target)
-        for flow, (_, target) in active.items():
+        for flow, (_, target, _) in active.items():
             change(flow[0].version, "del", flow, target)
         for source in targets:
             policy_rule(source.version, "del", LINUX_TUN_SOURCE_PRIORITY, "iif", "lo", "from", str(source),
@@ -1738,7 +1750,9 @@ class TLSFallbackServer(ThreadingHTTPServer):
             queued = not peer_available()
             # Bound the backlog after identifying the peer. A full queue must
             # still let the listener classify the next authenticated CONNECT.
-            limit = 2 * history.capacity
+            # Keep room for bursts during a load reduction. Waiting sockets
+            # still count against a smaller budget under descriptor pressure.
+            limit = history.capacity + min(HANDSHAKE_LIMIT, 2 * history.capacity)
             overflow = queued and (len(self.waiting) >= limit
                                    or sum(peer == endpoint for peer in self.peers.values()) >= limit)
             if overflow:
@@ -1762,8 +1776,14 @@ class TLSFallbackServer(ThreadingHTTPServer):
             with history.lock:
                 self.waiting[request] = endpoint
                 check = handler.check_client if replayable else None
-                if not history.wait_for_client(check, available, request.gettimeout()):
-                    raise TimeoutError
+                started = monotonic()
+                try:
+                    if not history.wait_for_client(check, available, request.gettimeout()):
+                        history.events["queue_timeouts"] += 1
+                        raise TimeoutError
+                finally:
+                    elapsed = int((monotonic() - started) * 1000)
+                    history.events["max_queue_ms"] = max(history.events["max_queue_ms"], elapsed)
                 del self.waiting[request]
                 self.load[endpoint] += 1
         if self.loop is None:

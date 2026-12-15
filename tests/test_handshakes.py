@@ -37,7 +37,7 @@ class HandshakeTests(unittest.TestCase):
         client.sock.sendall(HELLO)
         return client
 
-    def accept_direct(self, target):
+    def accept_direct(self, target, path="direct"):
         stream = self.stack.enter_context(self.backend.accept()[0])
         stream.settimeout(1)
         data = b""
@@ -46,7 +46,7 @@ class HandshakeTests(unittest.TestCase):
             self.assertTrue(chunk)
             data += chunk
         self.assertTrue(data.startswith(f"CONNECT 192.0.2.1:{target} ".encode()))
-        self.assertIn(b"Basic " + b64encode(f"direct:{self.secret}".encode()), data)
+        self.assertIn(b"Basic " + b64encode(f"{path}:{self.secret}".encode()), data)
         return stream
 
     def answer(self, stream):
@@ -121,16 +121,48 @@ class HandshakeTests(unittest.TestCase):
     def test_two_busy_queues_do_not_block_a_fresh_destination(self):
         self.check_recovery(48, 48)
 
+    def test_small_pool_does_not_serialize_a_usable_path_behind_one_probe(self):
+        self.history.capacity = 4
+        key = (ip_address("192.0.2.1"), 443), "direct"
+        self.history.failures[key] = (2, monotonic() - 1, 0, None)
+        lead = self.client(443)
+        self.accept_direct(443)
+        self.assertIn(key, self.history.probes)
+        client = self.client(443)
+        self.answer(self.accept_direct(443, "fragmented"))
+        self.check_reply(client)
+        self.assertIn(key, self.history.probes)
+        self.check_fresh_connection()
+        self.close_pending([lead])
+
+    def test_reduced_capacity_absorbs_short_bursts_without_503(self):
+        for capacity in (4, 8, 24):
+            with self.subTest(capacity=capacity):
+                self.history.capacity = capacity
+                self.check_recovery(2 * capacity + 1)
+                self.history.events.clear()
+
     def test_queue_limits_reject_only_excess_waiters(self):
         self.history.capacity = 8
         # Two active per recovering peer. Hit the peer limit and the shared limit.
-        for counts, port in (([16], 440), ([12, 8], 441)):
+        for counts, port in (([24], 440), ([16, 12], 441)):
             clients = self.recovering_clients(counts)
             with self.assertRaisesRegex(OSError, "503"):
                 self.client(port)
             self.check_fresh_connection()
             self.close_pending(clients)
         self.assertEqual(self.history.events["queue_overflows"], 2)
+
+    def test_queue_wait_timeout_is_reported_separately_from_overflow(self):
+        self.history.capacity = 4
+        clients = self.recovering_clients([2])
+        with patch.object(freedom.TLSFallbackHandler, "timeout", 0.2):
+            pending = self.client(440)
+            self.assertEqual(pending.sock.recv(1), b"")
+        self.close_pending(clients)
+        self.assertEqual(self.history.events["queue_timeouts"], 1)
+        self.assertGreater(self.history.events["max_queue_ms"], 0)
+        self.assertFalse(self.history.events["queue_overflows"])
 
     def test_borrowers_leave_capacity_for_new_destinations(self):
         clients = []

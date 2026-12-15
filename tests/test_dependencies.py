@@ -1394,6 +1394,38 @@ class DependencyTests(unittest.TestCase):
                 self.assertCountEqual([cmd[4:] for cmd in commands if cmd[3] == "add"],
                                       [cmd[4:] for cmd in commands if cmd[3] == "del"])
 
+    def test_linux_relearns_a_preserved_socket_only_after_fresh_two_way_progress(self):
+        rules = b'[{"priority":32766,"table":"254"}]'
+        flow = "0 0 192.0.2.1:51111 8.8.8.8:443 uid:42 sk:11 bytes_acked:4096 bytes_received:8192 lastrcv:10"
+        idle = flow.replace("lastrcv:10", "lastrcv:150000")
+        sent = idle.replace("4096", "6144")
+        reply = sent.replace("150000", "10").replace("8192", "9216")
+        inbound = {"address": ["198.18.0.1/30"], "route_address": ["0.0.0.0/0"]}
+        for case in ("resume", "reused", "changed", "conflict"):
+            history = freedom.RouteHistory()
+            last = reply.replace("sk:11", "sk:22") if case == "reused" else reply
+            with self.subTest(case=case), patch("freedom.shutil.which", side_effect=lambda name, **_: name), \
+                    patch("freedom.subprocess.check_output", side_effect=[flow, rules, idle, sent, last]), \
+                    patch("freedom.subprocess.run", return_value=Mock(returncode=0)) as run, \
+                    patch("freedom.monotonic", return_value=0) as clock:
+                def actions():
+                    return [c.args[0][3] for c in run.call_args_list if "uidrange" in c.args[0]]
+
+                with freedom.preserve_linux_tcp(inbound, history) as prune:
+                    self.assertEqual(actions(), ["add"])
+                    for at in (150, 153):
+                        clock.return_value = at
+                        prune()
+                        self.assertEqual(actions(), ["add", "del"])
+                    if case == "changed":
+                        history.generation += 1
+                    elif case == "conflict":
+                        history.transfers.add(freedom.TLSTransfer((ip_address("8.8.8.8"), 443), 1, 1, direct=False))
+                    clock.return_value = 156
+                    prune()
+                    self.assertEqual(actions(), ["add", "del"] + (["add"] if case == "resume" else []))
+                self.assertEqual(actions().count("add"), actions().count("del"))
+
     def test_linux_only_promotes_the_live_socket_after_recovering_from_missing_samples(self):
         rules = b'[{"priority":32766,"table":"254"}]'
         flow = "0 0 198.18.0.1:51111 8.8.8.8:443 uid:42 sk:11 bytes_acked:4096 bytes_received:8192 lastrcv:10"
