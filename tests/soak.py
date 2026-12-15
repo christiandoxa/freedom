@@ -1,7 +1,10 @@
 """Linux-only, isolated dual-stack soak. Run via unshare --net, never on the host network."""
 
-from contextlib import ExitStack
+from base64 import b64encode
+from contextlib import ExitStack, suppress
 import hashlib
+from http.client import HTTPResponse
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -23,6 +26,7 @@ TARGETS = ("8.8.8.8", "2001:4860::8")
 TUN = ("198.18.0.1", "fdfe:dcba:9876::1")
 PORT = 8443
 PAYLOAD = b"echo" * 1024
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def ip(*args):
@@ -53,11 +57,81 @@ def configure(interface, suffix):
 
 class Echo(BaseRequestHandler):
     def handle(self):
-        with self.server.context.wrap_socket(self.request, server_side=True) as stream:
+        with suppress(OSError), self.server.context.wrap_socket(self.request, server_side=True) as stream:
             while data := stream.recv(16384):
                 if data == b"close":
                     break
                 stream.sendall(data)
+
+
+def accept_key(key):
+    return b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+
+
+class Live(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        self.request = self.server.context.wrap_socket(self.request, server_side=True)
+        super().setup()
+
+    def do_GET(self):
+        self.close_connection = True
+        with suppress(OSError):
+            if self.path == "/stream":
+                self.send_response_only(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                started = monotonic()
+                number = 0
+                while True:
+                    self.wfile.write(b"1000\r\n" + number.to_bytes(8, "big") + PAYLOAD[8:] + b"\r\n")
+                    number += 1
+                    # Catch up after backpressure instead of delaying every later sample.
+                    sleep(max(0, started + number - monotonic()))
+            assert self.path == "/chat" and self.headers["Upgrade"] == "websocket"
+            self.send_response_only(101)
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Sec-WebSocket-Accept", accept_key(self.headers["Sec-WebSocket-Key"]))
+            self.end_headers()
+            # The fixture only exchanges short, complete binary frames.
+            while header := self.rfile.read(2):
+                assert header[0] == 0x82 and 128 <= header[1] < 254
+                mask = self.rfile.read(4)
+                body = self.rfile.read(header[1] - 128)
+                self.wfile.write(bytes((0x82, len(body))) + masked(body, mask))
+
+    def finish(self):
+        with self.connection:
+            super().finish()
+
+
+def masked(data, mask):
+    return bytes(value ^ mask[i % 4] for i, value in enumerate(data))
+
+
+def chat_roundtrip(stream):
+    message, mask = os.urandom(64), os.urandom(4)
+    stream.sendall(b"\x82\xc0" + mask + masked(message, mask))
+    with stream.makefile("rb") as reader:
+        assert reader.read(66) == b"\x82\x40" + message
+
+
+def live_sessions(stack, tls):
+    chat, media = [stack.enter_context(connect(tls, address, port=PORT + 1)) for address in TARGETS]
+    assert [s.getsockname()[0] for s in (chat, media)] == list(TUN)
+    key = b64encode(os.urandom(16)).decode()
+    chat.sendall(("GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                  f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n").encode())
+    with HTTPResponse(chat) as upgrade:
+        upgrade.begin()
+        assert upgrade.status == 101 and upgrade.getheader("Sec-WebSocket-Accept") == accept_key(key)
+    media.sendall(b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    response = stack.enter_context(HTTPResponse(media))
+    response.begin()
+    assert response.status == 200 and response.chunked
+    return chat, response
 
 
 def serve(directory):
@@ -75,9 +149,10 @@ def serve(directory):
             class Server(ThreadingTCPServer):
                 address_family = socket.AF_INET6 if ipv6 else socket.AF_INET
                 daemon_threads = True
-            server = stack.enter_context(Server((address, PORT), Echo))
-            server.context = context
-            Thread(target=server.serve_forever, daemon=True).start()
+            for port, handler in ((PORT, Echo), (PORT + 1, Live)):
+                server = stack.enter_context(Server((address, port), handler))
+                server.context = context
+                Thread(target=server.serve_forever, daemon=True).start()
         print("listening", flush=True)
         sys.stdin.read()
 
@@ -104,11 +179,11 @@ def exchange(stream):
     assert result == PAYLOAD
 
 
-def connect(context, address, uid=65534):
+def connect(context, address, uid=65534, *, port=PORT, timeout=6):
     # Let Linux attribute the client socket to an ordinary, unprivileged user.
     os.seteuid(uid)
     try:
-        raw = socket.create_connection((address, PORT), timeout=6)
+        raw = socket.create_connection((address, port), timeout=timeout)
     finally:
         os.seteuid(0)
     with raw:
@@ -140,7 +215,8 @@ def rules():
 
 def learned():
     return [rule for table in rules() for rule in json.loads(table)
-            if rule.get("priority") == APP["LINUX_PRESERVE_PRIORITY"] and rule.get("uid_start") == 65534]
+            if rule.get("priority") == APP["LINUX_PRESERVE_PRIORITY"] and rule.get("uid_start") == 65534
+            and rule.get("dport") == PORT]
 
 
 def tunnel_ready():
@@ -153,7 +229,73 @@ def tunnel_ready():
     return True
 
 
-def main(duration):
+def impair_link(tls, stream, chat, outage):
+    # Only the test veth in the private namespace receives a queue discipline.
+    def netem(handle, *args):
+        subprocess.run(["tc", "qdisc", "replace", "dev", "client0", "root", "handle", handle, "netem", *args],
+                       check=True, timeout=5)
+
+    def counters():
+        queues = json.loads(subprocess.check_output(["tc", "-j", "-s", "qdisc", "show", "dev", "client0"]))
+        return next(q for q in queues if q["kind"] == "netem")
+
+    netem("1:", "delay", "80ms")
+    try:
+        start = monotonic()
+        exchange(stream)
+        delay = monotonic() - start
+        assert delay >= 0.07
+        netem("2:", "loss", "8%")
+        for _ in range(12):
+            for _ in range(12):
+                exchange(stream)
+            dropped = counters()["drops"]
+            if dropped:
+                break
+        assert dropped > 0
+        netem("3:", "loss", "100%")
+        subprocess.run(["tc", "qdisc", "add", "dev", "client0", "clsact"], check=True, timeout=5)
+        subprocess.run(["tc", "filter", "add", "dev", "client0", "ingress", "matchall", "action", "drop"],
+                       check=True, timeout=5)
+        before = counters()
+        stream.sendall(PAYLOAD)
+        start = monotonic()
+        try:
+            with connect(tls, TARGETS[0], 65533, timeout=1):
+                raise AssertionError("A new handshake succeeded during the outage")
+        except OSError:
+            pass
+        sleep(max(0, outage - (monotonic() - start)))
+        after = counters()
+        assert after["drops"] > before["drops"] and after["packets"] == before["packets"]
+        ingress = json.loads(subprocess.check_output(["tc", "-s", "-j", "filter", "show", "dev", "client0",
+                                                      "ingress"], timeout=5))
+        incoming = sum(entry.get("options", {}).get("rule_hit", 0) for entry in ingress)
+        assert incoming, "No incoming traffic tested during the outage"
+    finally:
+        subprocess.run(["tc", "qdisc", "del", "dev", "client0", "clsact"], check=False, timeout=5,
+                       stderr=subprocess.DEVNULL)
+        subprocess.run(["tc", "qdisc", "del", "dev", "client0", "root"], check=True, timeout=5)
+    start = monotonic()
+    with connect(tls, TARGETS[0], 65533) as replacement:
+        exchange(replacement)
+    recovery = monotonic() - start
+    assert recovery < 3
+    # The original TCP stream can still be waiting on a retransmission timer.
+    timeout = stream.gettimeout()
+    stream.settimeout(max(timeout, 2 * outage))
+    with stream.makefile("rb") as reader:
+        assert reader.read(len(PAYLOAD)) == PAYLOAD
+    stream.settimeout(timeout)
+    existing = monotonic() - start
+    chat_roundtrip(chat)
+    print(json.dumps(dict(delayed_ms=round(delay * 1000), dropped=dropped, outage_seconds=outage,
+                          incoming_drops=incoming, outgoing_drops=after["drops"] - before["drops"],
+                          existing_reply_ms=round(existing * 1000, 2),
+                          new_connection_ms=round(recovery * 1000, 2), outage_recovered=True)), flush=True)
+
+
+def main(duration, faults=False):
     isolated()
     print(json.dumps({"duration": duration, "sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest()}), flush=True)
     with TemporaryDirectory() as directory, ExitStack() as stack:
@@ -180,14 +322,27 @@ def main(duration):
         with ExitStack() as active:
             streams = [active.enter_context(connect(tls, address)) for address in TARGETS]
             assert [s.getsockname()[0] for s in streams] == list(TUN)
+            chat, media = live_sessions(active, tls)
             start = monotonic()
-            stats = dict(rounds=0, native=0, tunnel=0, scoped=0, reconnects=0, changes=0, max_connect_ms=0)
+            last_chat = start
+            stats = dict(rounds=0, native=0, tunnel=0, scoped=0, reconnects=0, changes=0,
+                         max_connect_ms=0, websocket=0, max_chat_gap_s=0, chunks=0)
             interval = 5
-            change_every = 1800 if duration >= 3600 else 20
+            change_every = 1800 if duration >= 3600 else min(120, max(20, duration // 5))
+            next_sample = start
             while True:
                 for stream in streams:
                     exchange(stream)
                 elapsed = monotonic() - start
+                # Leave the chat idle longer than the route lifetime during extended runs.
+                if duration < 240 or not 5 < elapsed % 300 < 185 or elapsed >= duration:
+                    chat_roundtrip(chat)
+                    stats["websocket"] += 1
+                    stats["max_chat_gap_s"] = max(stats["max_chat_gap_s"], round(monotonic() - last_chat, 1))
+                    last_chat = monotonic()
+                while stats["chunks"] <= int(elapsed):
+                    assert media.read(4096) == stats["chunks"].to_bytes(8, "big") + PAYLOAD[8:]
+                    stats["chunks"] += 1
                 if elapsed >= duration:
                     break
                 if elapsed >= (stats["changes"] + 1) * change_every:
@@ -218,14 +373,20 @@ def main(duration):
                                 exchange(replacement)
                                 stats["reconnects"] += 1
                 stats["rounds"] += 1
-                if stats["rounds"] % 12 == 1 or duration < 120:
+                if faults and stats["rounds"] == 1:
+                    impair_link(tls, streams[0], chat, APP["RESPONSE_CHECK_DELAY"] + 3 if duration >= 600 else 2)
+                if monotonic() >= next_sample or duration < 120:
                     report(start, worker.pid, stats)
+                    next_sample = monotonic() + 60
                 sleep(max(0, min(interval, duration - (monotonic() - start))))
             report(start, worker.pid, stats)
         worker.send_signal(signal.SIGINT)
         assert worker.wait(timeout=15) == 0 and before == rules(), "Policy was not restored"
         assert stats["native"] and stats["reconnects"] and stats["scoped"] == stats["rounds"] * 2
         assert stats["tunnel"] >= 2 * (1 + stats["changes"])
+        assert stats["chunks"] >= duration and stats["websocket"] >= 2
+        if duration >= 240:
+            assert stats["max_chat_gap_s"] >= 180
         print(json.dumps({"completed": True, "routes_restored": True, **stats}), flush=True)
 
 
@@ -237,4 +398,4 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["freedom"]:
         raise SystemExit(run_freedom())
     else:
-        main(int(sys.argv[1]) if len(sys.argv) > 1 else 86400)
+        main(int(sys.argv[1]) if len(sys.argv) > 1 else 86400, "--faults" in sys.argv[2:])

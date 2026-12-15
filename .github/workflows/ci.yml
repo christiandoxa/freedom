@@ -55,3 +55,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: sudo -n unshare --net /usr/bin/env "FREEDOM_TEST_BACKEND=$FREEDOM_TEST_BACKEND" "$(command -v python)" tests/tun_smoke.py
+      - name: Exercise WebSocket and streaming recovery on an isolated link
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo -n unshare --net /usr/bin/env "FREEDOM_TEST_BACKEND=$FREEDOM_TEST_BACKEND" "$(command -v python)" tests/soak.py 75 --faults

@@ -1,15 +1,18 @@
 from argparse import ArgumentTypeError
 import asyncio
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 import hashlib
 from http.client import HTTPConnection
+from io import StringIO
 from ipaddress import ip_address, ip_network
+import json
 from pathlib import Path
 import socket
 from ssl import MemoryBIO, PROTOCOL_TLS_CLIENT, SSLContext, SSLWantReadError, SSLCertVerificationError
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event, Thread, active_count
+from threading import Barrier, BoundedSemaphore, Event, Thread, active_count
 from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
@@ -495,6 +498,149 @@ class DependencyTests(unittest.TestCase):
         direct.closed = True
         self.assertFalse(history.direct_services())
 
+    def test_live_fallback_still_vetoes_a_service_after_512_flows(self):
+        history = freedom.RouteHistory()
+        endpoint = ip_address("192.0.2.1"), 443
+        for _ in range(600):
+            history.record(freedom.TLSTransfer(endpoint, 2048, 4096), 0.1, 0)
+        self.assertEqual(history.direct_services(), {endpoint})
+        fallback = freedom.TLSTransfer(endpoint, 2048, 4096, direct=False)
+        history.record(fallback, 0.1, 0)
+        self.assertEqual(len(history.transfers), 601)
+        self.assertFalse(history.direct_services())
+        history.transfers.remove(fallback)
+        self.assertEqual(history.direct_services(), {endpoint})
+
+    def test_unanswered_stream_loses_preference_but_remains_usable(self):
+        client, left = socket.socketpair()
+        peer, right = socket.socketpair()
+        history = freedom.RouteHistory()
+        flow = freedom.TLSTransfer((ip_address("192.0.2.1"), 8443), 1024, 1024)
+        with client, peer, patch("freedom.monotonic", return_value=0) as clock:
+            client.settimeout(3)
+            peer.settimeout(3)
+            stream = freedom.forward_streams(left, right, (history, flow, 0.1, 0))
+            worker = Thread(target=asyncio.run, args=(stream,), daemon=True)
+            worker.start()
+            client.sendall(b"ping")
+            self.assertEqual(read_bytes(peer, 4), b"ping")
+            peer.sendall(b"pong")
+            self.assertEqual(read_bytes(client, 4), b"pong")
+            deadline = monotonic() + 2
+            while not history.timings and monotonic() < deadline:
+                sleep(0.01)
+            clock.return_value = 60
+            history.check_progress()
+            self.assertFalse(history.events)
+            self.assertEqual(history.direct_services(), {flow.endpoint})
+            client.sendall(b"next")
+            self.assertEqual(read_bytes(peer, 4), b"next")
+            clock.return_value = 91
+            history.check_progress()
+            history.check_progress()
+            self.assertTrue(history.recheck.is_set())
+            self.assertFalse(history.direct_services())
+            peer.sendall(b"late")
+            self.assertEqual(read_bytes(client, 4), b"late")
+            history.check_progress()
+            self.assertEqual(history.direct_services(), {flow.endpoint})
+            with patch("freedom.sys.stderr", new_callable=StringIO) as output:
+                history.report()
+                history.report()
+            self.assertEqual(json.loads(output.getvalue().split(" ", 1)[1]),
+                             {"active_tls": 1, "unanswered": 1, "resumed": 1})
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(history.transfers)
+
+    def test_cooldowns_are_per_path_and_reset_after_recovery_or_route_change(self):
+        history = freedom.RouteHistory()
+        endpoint = ip_address("192.0.2.1"), 443
+        with patch("freedom.monotonic", return_value=10) as clock:
+            for _ in range(2):
+                self.assertTrue(history.admit(endpoint, "direct", 0))
+                history.finish(endpoint, "direct", 0, False)
+            self.assertFalse(history.admit(endpoint, "direct", 0))
+            self.assertTrue(history.admit((endpoint[0], 8443), "direct", 0))
+            self.assertTrue(history.admit(endpoint, "fragmented", 0))
+            history.finish(endpoint, "fragmented", 0, True)
+            clock.return_value += 1
+            self.assertTrue(history.admit(endpoint, "direct", 0))
+            self.assertFalse(history.admit(endpoint, "direct", 0))
+            history.finish(endpoint, "direct", 0, False)
+            clock.return_value += 1
+            self.assertFalse(history.admit(endpoint, "direct", 0))
+            clock.return_value += 1
+            self.assertTrue(history.admit(endpoint, "direct", 0))
+            history.finish(endpoint, "direct", 0, True)
+            self.assertFalse(history.failures)
+            self.assertEqual(history.events["paths_recovered"], 1)
+            for _ in range(2):
+                self.assertTrue(history.admit(endpoint, "relay", 0))
+                history.finish(endpoint, "relay", 0, False)
+            self.assertFalse(history.admit(endpoint, "relay", 0))
+            self.assertTrue(history.admit(endpoint, "fragmented", 0))
+            with patch("freedom.existing_route_prefixes", return_value=[]):
+                history.refresh()
+            history.finish(endpoint, "fragmented", 0, False)
+            self.assertEqual(history.retry_count, 0)
+            self.assertFalse(history.failures)
+            self.assertTrue(history.admit(endpoint, "relay", 1))
+            history.finish(endpoint, "relay", 1, None)
+            self.assertFalse(history.failures)
+
+    def test_retry_burst_is_bounded_without_throttling_first_attempts(self):
+        history = freedom.RouteHistory()
+        endpoint = ip_address("192.0.2.1"), 443
+        with patch("freedom.monotonic", return_value=1) as clock, ThreadPoolExecutor(max_workers=12) as pool:
+            admitted = list(pool.map(lambda _: history.admit(endpoint, "relay", 0), range(500)))
+            self.assertEqual(sum(admitted), freedom.RETRY_LIMIT)
+            self.assertTrue(history.admit(endpoint, "direct", 0))
+            history.finish(endpoint, "relay", 0, None)
+            self.assertFalse(history.admit(endpoint, "fragmented", 0))
+            clock.return_value += 1
+            self.assertTrue(history.admit(endpoint, "fragmented", 0))
+            self.assertFalse(history.admit(endpoint, "relay", 0))
+            history.finish(endpoint, "fragmented", 0, None)
+            for _ in range(freedom.RETRY_LIMIT - 1):
+                history.finish(endpoint, "relay", 0, None)
+            self.assertEqual(history.retry_count, 0)
+
+    def test_slow_losing_dial_holds_its_worker_slot_until_it_really_finishes(self):
+        release = Event()
+        slots = BoundedSemaphore(1)
+
+        def slow_dial():
+            release.wait(5)
+
+        try:
+            with freedom.pending_tls_dial(slow_dial, slots):
+                pass
+            with freedom.pending_tls_dial(lambda: self.fail("extra dial"), slots) as result:
+                self.assertEqual(result, (None, None))
+        finally:
+            release.set()
+        self.assertTrue(slots.acquire(timeout=3))
+
+    def test_burst_waits_in_the_listen_queue_until_a_handshake_slot_is_free(self):
+        with patch("freedom.HANDSHAKE_LIMIT", 2), freedom.adaptive_tls_listener() as (port, _, secret), \
+                ExitStack() as stack:
+            auth = b64encode(f"freedom:{secret}".encode()).decode()
+            request = f"CONNECT 192.0.2.1:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n".encode()
+            clients = []
+            for _ in range(3):
+                client = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+                client.sendall(request)
+                clients.append(client)
+            for active in clients[:2]:
+                self.assertEqual(read_bytes(active, 12), b"HTTP/1.0 200")
+            client.settimeout(0.25)
+            with self.assertRaises(socket.timeout):
+                client.recv(1)
+            clients[0].close()
+            client.settimeout(5)
+            self.assertEqual(read_bytes(client, 12), b"HTTP/1.0 200")
+
     def test_only_half_closed_streams_expire_and_active_downloads_keep_draining(self):
         left, client = socket.socketpair()
         right, peer = socket.socketpair()
@@ -571,6 +717,7 @@ class DependencyTests(unittest.TestCase):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
         response = b"direct response"
         for delayed_path in ("fragmented", "relay", "lookup"):
+            history = freedom.RouteHistory()
             with self.subTest(path=delayed_path):
                 backup_started = Event()
                 release_backup = Event()
@@ -598,7 +745,7 @@ class DependencyTests(unittest.TestCase):
                         patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
                         patch("freedom.DIRECT_TLS_TIMEOUT", 0.3), \
                         patch("freedom.relay_destination", side_effect=resolve), \
-                        freedom.adaptive_tls_listener(Mock(ipv4_only=False)) as (port, _, secret), \
+                        freedom.adaptive_tls_listener(Mock(ipv4_only=False), history=history) as (port, _, secret), \
                         closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
                     auth = b64encode(f"freedom:{secret}".encode()).decode()
                     client.set_tunnel("8.8.8.8", 443, headers={"Proxy-Authorization": f"Basic {auth}"})
@@ -611,6 +758,9 @@ class DependencyTests(unittest.TestCase):
                         origin.sendall(response)
                         client.sock.settimeout(1)
                         self.assertEqual(read_bytes(client.sock, len(response)), response)
+                        pending = "fragmented" if delayed_path == "fragmented" else "relay"
+                        self.assertNotIn(((ip_address("8.8.8.8"), 443), pending), history.failures)
+                        self.assertEqual(history.retry_count, 0)
                     finally:
                         release_backup.set()
                     if delayed_path != "lookup":

@@ -38,7 +38,7 @@ Freedom keeps private, shared, link-local, and local multicast destinations on t
 
 Run Freedom without options. No host list is required. Freedom uses local connection metadata and keeps learned routes only for the current run. It does not send extra requests to test destinations.
 
-Freedom checks system routes about every five seconds. A change of gateway, interface or route clears recent latency estimates. Learned services need fresh traffic in both directions before they qualify again. Newly detected system destinations use direct TLS. A temporary failure to read the route table keeps the last known state. Restart Freedom to change the initial TUN exclusions or enable IPv6 if it was unavailable at startup.
+Freedom checks system routes about every five seconds. After a direct handshake failure or an unanswered transfer, it checks about once a second for five seconds. A change of gateway, interface or route clears recent latency estimates and retry cooldowns. Learned services need fresh traffic in both directions before they qualify again. Newly detected system destinations use direct TLS. A temporary failure to read the route table keeps the last known state. Restart Freedom to change the initial TUN exclusions or enable IPv6 if it was unavailable at startup.
 
 A new destination gets two seconds before a parallel attempt and up to 11 seconds of silence before relay fallback. Successful direct exchanges adjust those budgets per IP and TCP port to 0.4–3.5 seconds and 3–11 seconds, respectively. Samples expire after two minutes. A partial TLS response gets 1.5 seconds to make progress.
 
@@ -47,6 +47,16 @@ On Linux, Freedom keeps established TCP sockets on the system path as the tunnel
 On macOS and Windows, Freedom checks for repeated established TCP connections to the same service at startup. macOS also checks transferred bytes. Windows requires the same owning process. These startup exclusions cover the entire IP address for the current run. During the run, Freedom updates a temporary [sing-box rule set](https://sing-box.sagernet.org/en/docs/configuration/rule-set/) for live, active direct TLS streams. New TCP connections to the same IP and port can use the direct outbound inside the tunnel. The rule is withdrawn when the stream ends, goes idle for two minutes or conflicts with an active fallback stream. Existing connections keep their selected path.
 
 Different sites can share an IP address and port. A native route can therefore affect other sites on the same endpoint. Connections opened through the TUN can reconnect after Freedom stops.
+
+### Recovery and diagnostics
+
+Freedom tracks live TLS transfers until they close, including transfers beyond the 512-entry timing cache. If a client sends data and receives nothing for 30 seconds, Freedom suspends the learned preference for that service. A reply clears the warning. A silent connection with no pending send stays open. Encrypted traffic can include long uploads or slow replies, so Freedom never closes a stream or replays application data on this signal. The application must reconnect if its transport has failed.
+
+Two failed attempts on the same IP, TCP port and path start a one-second cooldown. Further failures double it up to four seconds for direct TLS and 30 seconds for backup paths. After a cooldown, one new connection can try that path again. A successful response clears the failure history. Other destinations keep independent timing and failure records.
+
+The local TLS listener handles up to 48 handshakes at a time. More connections wait in the system listen queue. Automatic retries share a limit of 32 concurrent attempts and 32 starts per second. Established sessions run separately.
+
+When there are events, automatic mode prints aggregate counts to the terminal about once per minute and on shutdown. The summary contains no addresses, names or message contents. `unanswered` and `resumed` count changes in response activity. `cooldown_skips`, `limited_retries` and `busy_workers` count deferred or skipped attempts. Automatic mode suppresses routine per-connection backend logs. Installation, startup and fatal errors can still contain system details.
 
 Use `--tls-mode records` or `--tls-mode packets` to force fragmentation, or `--tls-mode direct` to forward TLS intact. Explicit modes skip automatic learning. Proxy-only mode defaults to TLS record fragmentation. [sing-box TLS fragmentation](https://sing-box.sagernet.org/configuration/route/rule_action/#tls_fragment)
 
@@ -101,4 +111,6 @@ For a Docker run, use a Linux container with networking set to `none`, a read-on
 sudo unshare --net env FREEDOM_TEST_BACKEND=/absolute/path/to/sing-box python3 -B tests/soak.py
 ```
 
-Two isolated namespaces exchange TLS data over a virtual link. The test holds IPv4 and IPv6 streams open, checks new connections under two user IDs, reconnects after deliberate closes and adds or removes a test route every 30 minutes. It reports resident memory and socket counts for Freedom and sing-box about once per minute. A completed run also checks that the original routing policy was restored.
+Two isolated namespaces exchange TLS data over a virtual link. The test keeps a WebSocket and a chunked HTTPS download open, checks data order, leaves the chat idle for three minutes at a time, verifies new connections under two user IDs and reconnects after deliberate closes. A 24-hour run changes a route every 30 minutes. It reports resident memory and socket counts for Freedom and sing-box about once per minute. A completed run also checks that the original routing policy was restored.
+
+Append a duration in seconds and `--faults` to exercise delay, random packet loss and a complete two-way outage on the isolated link. This requires `tc` with netem and ingress filtering. Linux CI runs `tests/soak.py 75 --faults`. Runs of at least ten minutes extend the outage to 33 seconds to exercise the unanswered-transfer check. The test measures the first new TLS exchange after connectivity returns and checks that existing connections can still exchange data.
