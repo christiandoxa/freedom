@@ -540,6 +540,30 @@ class DependencyTests(unittest.TestCase):
             clock.return_value += 21
             self.assertEqual(history.timeouts(endpoint), history.timeouts(other))
 
+    def test_unrelated_successes_do_not_replace_a_destinations_health_history(self):
+        history = freedom.RouteHistory()
+        address = ip_address("192.0.2.1")
+        endpoint = address, 443
+        other = address, 8443
+        with patch("freedom.monotonic", return_value=10) as clock:
+            for ok in (False, True, False, True):
+                history.finish(history.admit(endpoint, "direct", 0), ok)
+            for _ in range(128):
+                history.finish(history.admit(other, "direct", 0), True)
+            self.assertEqual(history.timeouts(endpoint)[0], 1)
+            self.assertEqual(history.timeouts(other)[0], freedom.SILENT_TLS_FALLBACK_DELAY)
+            self.assertEqual(len(history.outcomes[other]), 64)
+            clock.return_value += 20
+            self.assertEqual(history.timeouts(endpoint), history.timeouts(other))
+            for port in range(1000, 1513):
+                history.finish(history.admit((address, port), "direct", 0), True)
+            self.assertEqual(len(history.outcomes), 512)
+            self.assertNotIn((address, 1000), history.outcomes)
+            self.assertIn((address, 1512), history.outcomes)
+            with patch("freedom.existing_route_prefixes", return_value=[]):
+                history.refresh()
+            self.assertFalse(history.outcomes)
+
     def test_native_load_samples(self):
         self.assertGreaterEqual(freedom.available_memory(), 0)
         self.assertTrue(all(value >= 0 for value in freedom.tcp_counters()))
@@ -743,22 +767,101 @@ class DependencyTests(unittest.TestCase):
             history.finish(history.admit(endpoint, "direct", 0), False)
         probe = history.admit(endpoint, "direct", 0, recover=True)
         waiting = Event()
+        waiters = 0
         wait_for = history.lock.wait_for
 
         def wait(*args, **kwargs):
-            waiting.set()
+            nonlocal waiters
+            waiters += 1
+            if waiters == 15:
+                waiting.set()
             return wait_for(*args, **kwargs)
 
-        with patch.object(history.lock, "wait_for", side_effect=wait), ThreadPoolExecutor(1) as pool:
-            client = pool.submit(history.admit, endpoint, "direct", 0, recover=True)
+        with patch.object(history.lock, "wait_for", side_effect=wait), ThreadPoolExecutor(15) as pool:
+            clients = [pool.submit(history.admit, endpoint, "direct", 0, recover=True) for _ in range(15)]
             self.assertTrue(waiting.wait(2))
-            self.assertFalse(client.done())
+            sleep(0.8)
             history.finish(probe, True)
-            ticket = client.result(timeout=1)
-            self.assertTrue(ticket)
-            history.finish(ticket, True)
+            for client in clients:
+                ticket = client.result(timeout=1)
+                self.assertTrue(ticket)
+                history.finish(ticket, True)
         self.assertFalse(history.active)
         self.assertEqual(history.events["early_probes"], 1)
+
+    def test_recovery_wait_tracks_latency_and_loss_with_a_ceiling(self):
+        endpoint = ip_address("192.0.2.1"), 443
+
+        def wait_limit(latency, loss=False, age=0, deadline=None):
+            with patch("freedom.monotonic", return_value=10) as clock:
+                history = freedom.RouteHistory()
+                if latency is not None:
+                    history.record(freedom.TLSTransfer(endpoint, 1024, 1024), latency, 0)
+                clock.return_value += age
+                for _ in range(2):
+                    history.finish(history.admit(endpoint, "direct", 0), False)
+                probe = history.admit(endpoint, "direct", 0, recover=True)
+                if loss:
+                    history.loss_until = clock.return_value + 6
+                with patch.object(history.lock, "wait_for", return_value=False) as wait:
+                    self.assertIsNone(history.admit(endpoint, "direct", 0, recover=True, deadline=deadline))
+                history.finish(probe, None)
+                return wait.call_args.kwargs["timeout"]
+
+        fast, slow = wait_limit(0.01), wait_limit(1)
+        self.assertGreater(fast, 0.8)
+        self.assertGreater(slow, fast)
+        self.assertGreater(wait_limit(0.01, loss=True), fast)
+        self.assertLessEqual(wait_limit(30, loss=True), 3.5)
+        self.assertEqual(wait_limit(1, age=121), wait_limit(None))
+        self.assertEqual(wait_limit(1, deadline=10.25), 0.25)
+
+    def test_no_dial_after_the_recovery_deadline(self):
+        history = freedom.RouteHistory()
+        endpoint = ip_address("192.0.2.1"), 443
+        with patch("freedom.monotonic", return_value=2):
+            self.assertIsNone(history.admit(endpoint, "direct", 0, recover=True, deadline=2))
+            self.assertFalse(history.active)
+            self.assertTrue(history.admit(endpoint, "direct", 0))
+
+    def test_four_busy_destinations_leave_retry_capacity_for_another(self):
+        address = ip_address("192.0.2.1")
+        for capacity in (freedom.HANDSHAKE_LIMIT, 12):
+            for mode in ("concurrent", "starts", "workers"):
+                with self.subTest(capacity=capacity, mode=mode), patch("freedom.monotonic", return_value=1) as clock:
+                    history = freedom.RouteHistory()
+                    history.capacity = capacity
+                    workers = []
+                    live = []
+                    for _ in range(freedom.ENDPOINT_RETRY_LIMIT):
+                        for port in range(1000, 1004):
+                            ticket = history.admit((address, port), "fragmented", 0)
+                            if not ticket:
+                                continue
+                            if mode == "workers":
+                                release = history.reserve_worker(ticket)
+                                if release:
+                                    workers.append(release)
+                            if mode == "concurrent":
+                                live.append(ticket)
+                            else:
+                                history.finish(ticket, None)
+                        if mode == "workers":
+                            clock.return_value += 1
+                    if mode == "concurrent":
+                        clock.return_value += 1
+                    self.assertGreaterEqual(max(len(workers), len(live), len(history.retries)), 4)
+                    fifth = history.admit((address, 1004), "relay", 0)
+                    self.assertTrue(fifth)
+                    release = history.reserve_worker(fifth)
+                    self.assertTrue(release)
+                    release()
+                    for release in workers:
+                        release()
+                    for ticket in [*live, fifth]:
+                        history.finish(ticket, None)
+                    self.assertFalse(history.dialing)
+                    self.assertEqual(history.retry_count, 0)
 
     def test_one_destination_cannot_consume_the_retry_budget(self):
         history = freedom.RouteHistory()

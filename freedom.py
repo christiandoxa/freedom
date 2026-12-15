@@ -546,7 +546,7 @@ class RouteHistory:
         self.cpu_sample = monotonic(), process_time()
         self.tcp_sample = None
         self.loss_until = 0
-        self.outcomes = deque(maxlen=64)
+        self.outcomes = {}
         self.retries = deque()
         self.retry_count = 0
         self.dialing = Counter()
@@ -607,16 +607,36 @@ class RouteHistory:
                 transfer.waiting_since = None
                 transfer.stalled = False
 
-    def admit(self, endpoint, path, generation, *, recover=False):
+    @staticmethod
+    def _latency_estimate(sample, now):
+        if sample and now < sample[2]:
+            return sample[0] + 4 * sample[1]
+
+    def _retry_available(self, total, own):
+        limit = min(RETRY_LIMIT, max(8, self.capacity * 2 // 3))
+        if total >= limit or own >= min(ENDPOINT_RETRY_LIMIT, limit // 4):
+            return False
+        # Reserve the last quarter for destinations with little or no usage.
+        return total < limit - limit // 4 or own < max(1, limit // 16)
+
+    def admit(self, endpoint, path, generation, *, recover=False, deadline=None):
         with self.lock:
             key = endpoint, path
-            if recover and key in self.probes:
-                # Coalesce a burst behind its recovery probe only when no other path is usable.
-                self.lock.wait_for(lambda: key not in self.probes, timeout=0.5)
+            now = monotonic()
+            if recover and key in self.probes and generation == self.generation:
+                previous = self.failures.get(key)
+                estimate = self._latency_estimate(previous[3] if previous else None, now)
+                wait = max(1.5, estimate if estimate is not None else SILENT_TLS_FALLBACK_DELAY)
+                wait = min(3.5, wait + (0.5 if now < self.loss_until else 0))
+                if deadline is not None:
+                    wait = min(wait, deadline - now)
+                self.lock.wait_for(lambda: key not in self.probes or generation != self.generation, timeout=wait)
+                now = monotonic()
+            if deadline is not None and now >= deadline:
+                return None
             if generation != self.generation and path != "direct":
                 return None
-            now = monotonic()
-            failures, until, earliest = self.failures.get(key, (0, 0, 0))
+            failures, until, earliest, sample = self.failures.get(key, (0, 0, 0, None))
             early = recover and path == "direct" and now >= earliest
             if key in self.probes or (now < until and not early):
                 self.events["cooldown_skips"] += 1
@@ -624,11 +644,10 @@ class RouteHistory:
             if path != "direct":
                 while self.retries and now - self.retries[0][0] >= 1:
                     self.retries.popleft()
-                limit = min(RETRY_LIMIT, max(8, self.capacity * 2 // 3))
-                per_peer = min(ENDPOINT_RETRY_LIMIT, limit // 4)
                 busy = sum(peer == endpoint and route != "direct" for (peer, route), _ in self.active.values())
-                if (max(self.retry_count, len(self.retries)) >= limit or busy >= per_peer
-                        or sum(peer == endpoint for _, peer in self.retries) >= per_peer):
+                recent = sum(peer == endpoint for _, peer in self.retries)
+                if (not self._retry_available(self.retry_count, busy)
+                        or not self._retry_available(len(self.retries), recent)):
                     self.events["limited_retries"] += 1
                     return None
                 self.retries.append((now, endpoint))
@@ -640,7 +659,7 @@ class RouteHistory:
                         self.active[old] = other, None
                 self.probes.add(key)
                 if now < until:
-                    self.failures[key] = failures, until, now + 0.25
+                    self.failures[key] = failures, until, now + 0.25, sample
                     self.events["early_probes"] += 1
             ticket = object()
             self.active[ticket] = key, generation
@@ -654,8 +673,7 @@ class RouteHistory:
             if peer is None:
                 if self.dialing[None] >= HANDSHAKE_LIMIT:
                     return None
-            elif (self.dialing[peer] >= ENDPOINT_RETRY_LIMIT
-                  or sum(self.dialing.values()) - self.dialing[None] >= RETRY_LIMIT):
+            elif not self._retry_available(sum(self.dialing.values()) - self.dialing[None], self.dialing[peer]):
                 return None
             self.dialing[peer] += 1
 
@@ -685,7 +703,13 @@ class RouteHistory:
                 return
             now = monotonic()
             if path == "direct":
-                self.outcomes.append((now, endpoint, success))
+                results = self.outcomes.pop(endpoint, None)
+                if results is None:
+                    if len(self.outcomes) >= 512:
+                        self.outcomes.pop(next(iter(self.outcomes)))
+                    results = deque(maxlen=64)
+                results.append((now, success))
+                self.outcomes[endpoint] = results
             previous = self.failures.pop(key, None)
             if success:
                 if previous:
@@ -696,11 +720,13 @@ class RouteHistory:
             delay = min(ceiling, 2 ** min(5, count - 2)) if count >= 2 else 0
             if len(self.failures) >= 512:
                 self.failures.pop(next(iter(self.failures)))
-            self.failures[key] = count, now + delay, now + 0.25 if count > 2 else now
             self.events[path + "_failures"] += 1
+            sample = None
             if path == "direct":
-                self.timings.pop(endpoint, None)
+                # A pre-outage measurement may guide waiters, but must not shorten a new dial.
+                sample = self.timings.pop(endpoint, None) or (previous[3] if previous else None)
                 self.recheck.set()
+            self.failures[key] = count, now + delay, now + 0.25 if count > 2 else now, sample
 
     def check_progress(self):
         now = monotonic()
@@ -746,12 +772,11 @@ class RouteHistory:
     def timeouts(self, endpoint):
         now = monotonic()
         with self.lock:
-            sample = self.timings.get(endpoint)
-            results = [ok for when, peer, ok in self.outcomes if peer == endpoint and now - when < 20]
+            estimate = self._latency_estimate(self.timings.get(endpoint), now)
+            results = [ok for when, ok in self.outcomes.get(endpoint, ()) if now - when < 20]
             loss = now < self.loss_until
         silence, budget = SILENT_TLS_FALLBACK_DELAY, DIRECT_TLS_TIMEOUT
-        if sample and now < sample[2]:
-            estimate = sample[0] + 4 * sample[1]
+        if estimate is not None:
             silence, budget = min(3.5, max(0.4, estimate)), max(3, 4 * estimate)
         if loss:
             # Allow a retransmission on previously fast paths without delaying first attempts.
@@ -1377,10 +1402,10 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             pending = {}
             relay_ready = relay_stream = None
 
-            def launch(stack, path, connect, *, recover=False):
+            def launch(stack, path, connect, *, recover_by=None):
                 if path in attempts:
                     history.finish(attempts.pop(path)[0], False)
-                ticket = history.admit(endpoint, path, generation, recover=recover)
+                ticket = history.admit(endpoint, path, generation, recover=recover_by is not None, deadline=recover_by)
                 if ticket is None:
                     return None
                 attempts[path] = ticket, None
@@ -1418,7 +1443,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             def finish_direct():
                 if direct_ready is None and not pending and not candidates:
                     # With no viable alternative, let one client check for recovery immediately.
-                    launch(direct_dials, "direct", connect_direct, recover=True)
+                    launch(direct_dials, "direct", connect_direct, recover_by=same_route_deadline)
                 return wait_until(same_route_deadline)
 
             def relay_available():
