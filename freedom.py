@@ -8,6 +8,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 import ctypes
+import errno
 import hashlib
 from hmac import compare_digest
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
@@ -30,8 +31,8 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore, Event, Lock, Thread
-from time import monotonic, sleep
+from threading import Condition, Event, Lock, Thread
+from time import monotonic, process_time, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
@@ -88,6 +89,7 @@ NETWORK_CHECK_INTERVAL = 5
 RESPONSE_CHECK_DELAY = 30
 HANDSHAKE_LIMIT = 48
 RETRY_LIMIT = 32
+ENDPOINT_RETRY_LIMIT = 8
 LOCAL_NETWORKS = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
@@ -472,9 +474,65 @@ class TLSTransfer:
                 and self.received > self.baseline[1])
 
 
+def available_memory():
+    if sys.platform == "win32":
+        # MEMORYSTATUSEX starts with two DWORDs followed by seven 64-bit sizes.
+        status = (ctypes.c_uint64 * 8)()
+        status[0] = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status[2]
+    elif sys.platform == "darwin":
+        output = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=1)
+        pages = {name: int(count.strip().rstrip(".")) for name, _, count in
+                 (line.partition(":") for line in output.splitlines())
+                 if name in ("Pages free", "Pages inactive", "Pages speculative")}
+        reusable = pages["Pages free"] + pages["Pages inactive"] + pages.get("Pages speculative", 0)
+        return reusable * os.sysconf("SC_PAGESIZE")
+    else:
+        available = next(int(row.split()[1]) * 1024 for row in Path("/proc/meminfo").read_text().splitlines()
+                         if row.startswith("MemAvailable:"))
+        with suppress(OSError, ValueError):
+            limit = int(Path("/sys/fs/cgroup/memory.max").read_text())
+            available = min(available, limit - int(Path("/sys/fs/cgroup/memory.current").read_text()))
+        return available
+
+
+def spare_descriptors():
+    if os.name == "posix":
+        import resource
+
+        limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if limit != resource.RLIM_INFINITY:
+            try:
+                return limit - len(os.listdir("/proc/self/fd" if sys.platform == "linux" else "/dev/fd"))
+            except OSError as error:
+                if error.errno in (errno.EMFILE, errno.ENFILE):
+                    return 0
+                raise
+
+
+def tcp_counters():
+    if sys.platform == "win32":
+        sent = retransmitted = 0
+        for family in (socket.AF_INET, socket.AF_INET6):
+            stats = (ctypes.c_uint32 * 15)()  # MIB_TCPSTATS
+            if ctypes.windll.iphlpapi.GetTcpStatisticsEx(ctypes.byref(stats), family) == 0:
+                sent += stats[10]
+                retransmitted += stats[11]
+        return sent, retransmitted
+    if sys.platform == "darwin":
+        output = subprocess.check_output(["/usr/sbin/netstat", "-s", "-p", "tcp"], text=True, timeout=1)
+        rows = output.splitlines()
+        sent = next(int(row.split()[0]) for row in rows if row.endswith((" packets sent", " packet sent")))
+        repeated = next(int(row.split()[0]) for row in rows if "data packet" in row and "retransmitted" in row)
+        return sent, repeated
+    names, values = (row.split() for row in Path("/proc/net/snmp").read_text().splitlines() if row.startswith("Tcp:"))
+    return int(values[names.index("OutSegs")]), int(values[names.index("RetransSegs")])
+
+
 class RouteHistory:
     def __init__(self, paths=None):
-        self.lock = Lock()
+        self.lock = Condition(Lock())
         self.transfers = set()
         self.timings = {}
         self.generation = 0
@@ -482,12 +540,50 @@ class RouteHistory:
         self.system_routes = ()
         self.failures = {}
         self.probes = set()
+        self.active = {}
+        self.handshakes = 0
+        self.capacity = HANDSHAKE_LIMIT
+        self.cpu_sample = monotonic(), process_time()
+        self.tcp_sample = None
+        self.loss_until = 0
+        self.outcomes = deque(maxlen=64)
         self.retries = deque()
         self.retry_count = 0
-        self.direct_workers = BoundedSemaphore(HANDSHAKE_LIMIT)
-        self.retry_workers = BoundedSemaphore(RETRY_LIMIT)
+        self.dialing = Counter()
         self.recheck = Event()
         self.events = Counter()
+
+    def sample_load(self):
+        def sample(read):
+            try:
+                return read()
+            except (OSError, ValueError, KeyError, IndexError, StopIteration, subprocess.SubprocessError):
+                return None
+
+        memory, spare, tcp = sample(available_memory), sample(spare_descriptors), sample(tcp_counters)
+        now, cpu = monotonic(), process_time()
+        then, previous = self.cpu_sample
+        self.cpu_sample = now, cpu
+        target = HANDSHAKE_LIMIT
+        if now - then >= 0.5 and cpu - previous > 0.8 * (now - then):
+            target //= 2
+        if memory is not None:
+            target = min(target, memory // (4 * 1024 * 1024))
+        if spare is not None:
+            target = min(target, spare // 8)
+        with self.lock:
+            if len(self.transfers) >= 1024:
+                target = min(target, HANDSHAKE_LIMIT // 2)
+            capacity = min(HANDSHAKE_LIMIT, self.capacity + 4, max(4, target))
+            if capacity < self.capacity:
+                self.events["capacity_reductions"] += 1
+            self.capacity = capacity
+            if tcp and self.tcp_sample:
+                sent, repeated = (new - old for new, old in zip(tcp, self.tcp_sample))
+                if sent >= 0 and repeated >= 3 and repeated >= 0.03 * sent:
+                    self.loss_until = now + 6
+                    self.events["retransmit_windows"] += 1
+            self.tcp_sample = tcp
 
     def refresh(self):
         paths = set()
@@ -501,57 +597,106 @@ class RouteHistory:
             self.timings.clear()
             self.failures.clear()
             self.probes.clear()
+            self.lock.notify_all()
+            self.tcp_sample = None
+            self.loss_until = 0
+            self.outcomes.clear()
             self.events["route_changes"] += 1
             for transfer in self.transfers:
                 transfer.baseline = transfer.sent, transfer.received
                 transfer.waiting_since = None
                 transfer.stalled = False
 
-    def admit(self, endpoint, path, generation):
+    def admit(self, endpoint, path, generation, *, recover=False):
         with self.lock:
-            if generation != self.generation:
-                return path == "direct"
-            now = monotonic()
             key = endpoint, path
-            failures, until = self.failures.get(key, (0, 0))
-            if key in self.probes or now < until:
+            if recover and key in self.probes:
+                # Coalesce a burst behind its recovery probe only when no other path is usable.
+                self.lock.wait_for(lambda: key not in self.probes, timeout=0.5)
+            if generation != self.generation and path != "direct":
+                return None
+            now = monotonic()
+            failures, until, earliest = self.failures.get(key, (0, 0, 0))
+            early = recover and path == "direct" and now >= earliest
+            if key in self.probes or (now < until and not early):
                 self.events["cooldown_skips"] += 1
-                return False
+                return None
             if path != "direct":
-                while self.retries and now - self.retries[0] >= 1:
+                while self.retries and now - self.retries[0][0] >= 1:
                     self.retries.popleft()
-                if self.retry_count >= RETRY_LIMIT or len(self.retries) >= RETRY_LIMIT:
+                limit = min(RETRY_LIMIT, max(8, self.capacity * 2 // 3))
+                per_peer = min(ENDPOINT_RETRY_LIMIT, limit // 4)
+                busy = sum(peer == endpoint and route != "direct" for (peer, route), _ in self.active.values())
+                if (max(self.retry_count, len(self.retries)) >= limit or busy >= per_peer
+                        or sum(peer == endpoint for _, peer in self.retries) >= per_peer):
                     self.events["limited_retries"] += 1
-                    return False
-                self.retries.append(now)
+                    return None
+                self.retries.append((now, endpoint))
                 self.retry_count += 1
-            if failures >= 2 and now - until < 120:
+            if generation == self.generation and failures >= 2 and now - until < 120:
+                # Older attempts must still release their slots, but cannot resolve this probe.
+                for old, (other, _) in self.active.items():
+                    if other == key:
+                        self.active[old] = other, None
                 self.probes.add(key)
-            return True
+                if now < until:
+                    self.failures[key] = failures, until, now + 0.25
+                    self.events["early_probes"] += 1
+            ticket = object()
+            self.active[ticket] = key, generation
+            return ticket
 
-    def finish(self, endpoint, path, generation, success):
+    def reserve_worker(self, ticket):
+        # A losing dial can still be resolving a name after the handshake has finished.
         with self.lock:
+            (endpoint, path), _ = self.active[ticket]
+            peer = None if path == "direct" else endpoint
+            if peer is None:
+                if self.dialing[None] >= HANDSHAKE_LIMIT:
+                    return None
+            elif (self.dialing[peer] >= ENDPOINT_RETRY_LIMIT
+                  or sum(self.dialing.values()) - self.dialing[None] >= RETRY_LIMIT):
+                return None
+            self.dialing[peer] += 1
+
+        def release():
+            with self.lock:
+                self.dialing[peer] -= 1
+                if not self.dialing[peer]:
+                    del self.dialing[peer]
+
+        return release
+
+    def finish(self, ticket, success):
+        with self.lock:
+            if ticket not in self.active:
+                return
+            key, generation = self.active.pop(ticket)
+            endpoint, path = key
             if path != "direct":
                 self.retry_count -= 1
             if generation != self.generation:
                 return
-            key = endpoint, path
-            self.probes.discard(key)
+            if key in self.probes:
+                self.probes.remove(key)
+                self.lock.notify_all()
             # Cancellation or a faster competing path tells us nothing about reachability.
             if success is None:
                 return
+            now = monotonic()
+            if path == "direct":
+                self.outcomes.append((now, endpoint, success))
             previous = self.failures.pop(key, None)
             if success:
                 if previous:
                     self.events["paths_recovered"] += 1
                 return
-            now = monotonic()
             count = previous[0] + 1 if previous and now - previous[1] < 120 else 1
             ceiling = 4 if path == "direct" else 30
             delay = min(ceiling, 2 ** min(5, count - 2)) if count >= 2 else 0
             if len(self.failures) >= 512:
                 self.failures.pop(next(iter(self.failures)))
-            self.failures[key] = count, now + delay
+            self.failures[key] = count, now + delay, now + 0.25 if count > 2 else now
             self.events[path + "_failures"] += 1
             if path == "direct":
                 self.timings.pop(endpoint, None)
@@ -599,12 +744,21 @@ class RouteHistory:
             self.timings[transfer.endpoint] = mean, deviation, now + 120
 
     def timeouts(self, endpoint):
+        now = monotonic()
         with self.lock:
             sample = self.timings.get(endpoint)
-        if sample is None or monotonic() >= sample[2]:
-            return SILENT_TLS_FALLBACK_DELAY, DIRECT_TLS_TIMEOUT
-        estimate = sample[0] + 4 * sample[1]
-        return min(3.5, max(0.4, estimate)), min(DIRECT_TLS_TIMEOUT, max(3, 4 * estimate))
+            results = [ok for when, peer, ok in self.outcomes if peer == endpoint and now - when < 20]
+            loss = now < self.loss_until
+        silence, budget = SILENT_TLS_FALLBACK_DELAY, DIRECT_TLS_TIMEOUT
+        if sample and now < sample[2]:
+            estimate = sample[0] + 4 * sample[1]
+            silence, budget = min(3.5, max(0.4, estimate)), max(3, 4 * estimate)
+        if loss:
+            # Allow a retransmission on previously fast paths without delaying first attempts.
+            silence, budget = max(silence, 1), budget + 1
+        if len(results) >= 4 and sum(results) * 2 <= len(results):
+            silence = min(silence, 1)
+        return silence, min(DIRECT_TLS_TIMEOUT, budget)
 
     def direct_services(self):
         now = monotonic()
@@ -968,8 +1122,17 @@ def read_tls_start(stream):
 
 
 @contextmanager
-def pending_tls_dial(dial, workers=None):
-    ready, signal = socket.socketpair()
+def pending_tls_dial(dial, history, ticket):
+    release = history.reserve_worker(ticket)
+    if release is None:
+        yield None, None
+        return
+    try:
+        ready, signal = socket.socketpair()
+    except OSError:
+        release()
+        yield None, None
+        return
     lock = Lock()
     result = None
 
@@ -979,9 +1142,10 @@ def pending_tls_dial(dial, workers=None):
         with signal:
             try:
                 upstream = dial()
+            except (OSError, HTTPException):
+                upstream = None
             finally:
-                if workers is not None:
-                    workers.release()
+                release()
             with lock:
                 if ready.fileno() >= 0:
                     result = upstream
@@ -996,16 +1160,14 @@ def pending_tls_dial(dial, workers=None):
             return upstream
 
     with ready, signal:
-        # A losing DNS lookup can outlive the handshake that started it.
-        if workers is not None and not workers.acquire(blocking=False):
-            yield None, None
-            return
         try:
             Thread(target=connect, daemon=True).start()
-        except RuntimeError:
-            if workers is not None:
-                workers.release()
-            raise
+        except (OSError, RuntimeError):
+            release()
+            ready.close()
+            signal.close()
+            yield None, None
+            return
         try:
             yield ready, take
         finally:
@@ -1197,14 +1359,14 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             completed = True
             return winner, response
         finally:
-            for path, stream in attempts.items():
+            for ticket, stream in attempts.values():
                 success = None
                 if completed:
                     if winner is None or (stream is not None and stream.fileno() < 0):
                         success = False
                     elif stream is winner:
                         success = True
-                history.finish(endpoint, path, generation, success)
+                history.finish(ticket, success)
 
     def race(self, host, hello, candidates, dial, start, endpoint, generation, attempts):
         history = self.server.history
@@ -1215,18 +1377,17 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             pending = {}
             relay_ready = relay_stream = None
 
-            def launch(stack, path, connect):
+            def launch(stack, path, connect, *, recover=False):
                 if path in attempts:
-                    del attempts[path]
-                    history.finish(endpoint, path, generation, False)
-                if not history.admit(endpoint, path, generation):
+                    history.finish(attempts.pop(path)[0], False)
+                ticket = history.admit(endpoint, path, generation, recover=recover)
+                if ticket is None:
                     return None
-                attempts[path] = None
-                workers = history.direct_workers if path == "direct" else history.retry_workers
-                ready, take = stack.enter_context(pending_tls_dial(connect, workers))
+                attempts[path] = ticket, None
+                ready, take = stack.enter_context(pending_tls_dial(connect, history, ticket))
                 if ready is None:
                     del attempts[path]
-                    history.finish(endpoint, path, generation, None)
+                    history.finish(ticket, None)
                     with history.lock:
                         history.events["busy_workers"] += 1
                     return None
@@ -1244,18 +1405,33 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         return selected, response
                     path, take = pending.pop(selected)
                     stream = start(take())
+                    ticket, _ = attempts.pop(path)
                     if stream is None:
-                        del attempts[path]
-                        history.finish(endpoint, path, generation, False)
+                        history.finish(ticket, False)
                     else:
-                        attempts[path] = stream
+                        attempts[path] = ticket, stream
                     if selected is relay_ready:
                         relay_stream = stream
                         relay_ready = None
                         relay_dial.close()
 
+            def finish_direct():
+                if direct_ready is None and not pending and not candidates:
+                    # With no viable alternative, let one client check for recovery immediately.
+                    launch(direct_dials, "direct", connect_direct, recover=True)
+                return wait_until(same_route_deadline)
+
+            def relay_available():
+                try:
+                    return relay is not None and relay.available
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    return False
+
+            def connect_direct():
+                return dial(host, "direct", budget)
+
             started = monotonic()
-            launch(direct_dials, "direct", lambda: dial(host, "direct", budget))
+            direct_ready = launch(direct_dials, "direct", connect_direct)
             direct_deadline = started + budget
             selected, response = wait_until(direct_deadline, partial_timeout=grace,
                                             first_byte_deadline=started + silence)
@@ -1273,8 +1449,8 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             if selected is not None:
                 return selected, response
             excluded = self.server.excluded_routes + self.server.history.system_routes
-            if relay is None or not relay.available or relay_address(host, excluded) is None:
-                return wait_until(same_route_deadline)
+            if not relay_available() or relay_address(host, excluded) is None:
+                return finish_direct()
 
             address = None
             lookup_finished = False
@@ -1293,14 +1469,14 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 remaining = deadline - now
                 if remaining <= 0:
                     break
-                if not relay.available or (lookup_finished and address is None):
+                if not relay_available() or (lookup_finished and address is None):
                     pending.pop(relay_ready, None)
                     relay_dial.close()
-                    return wait_until(same_route_deadline)
+                    return finish_direct()
                 if relay_ready is None and relay_stream not in candidates:
                     relay_ready = launch(relay_dial, "relay", lambda remaining=remaining: dial_relay(remaining))
                     if relay_ready is None:
-                        return wait_until(same_route_deadline)
+                        return finish_direct()
                 selected, response = wait_until(min(deadline, now + interval), retry=True)
                 if selected is not None:
                     return selected, response
@@ -1387,23 +1563,30 @@ class TLSFallbackServer(ThreadingHTTPServer):
 
     def get_request(self):
         # Leave bursts in the listen queue while still letting serve_forever notice shutdown.
-        if not self.handshakes.acquire(timeout=0.1):
-            raise BlockingIOError
+        history = self.history
+        with history.lock:
+            if not history.lock.wait_for(lambda: history.handshakes < history.capacity, timeout=0.1):
+                raise BlockingIOError
+            history.handshakes += 1
         try:
             return super().get_request()
         except OSError:
-            self.handshakes.release()
+            self.release_handshake()
             raise
+
+    def release_handshake(self):
+        with self.history.lock:
+            self.history.handshakes -= 1
+            self.history.lock.notify()
 
     def shutdown_request(self, request):
         try:
             super().shutdown_request(request)
         finally:
-            self.handshakes.release()
+            self.release_handshake()
 
     async def serve(self):
         self.loop = asyncio.get_running_loop()
-        self.handshakes = BoundedSemaphore(HANDSHAKE_LIMIT)
         self.handoff = Lock()
         self.streams = set()
 
@@ -1881,7 +2064,12 @@ def watch_routes(history, directory, config):
         pending.replace(path)
 
     if dynamic:
-        publish(previous)
+        try:
+            publish(previous)
+        except OSError:
+            dynamic = False
+            history.events["service_rules_unavailable"] += 1
+    if dynamic:
         route = config["route"]
         files = [*route.get("rule_set", ()), {"type": "local", "tag": "services", "format": "source", "path": str(path)}]
         rules = list(route["rules"])
@@ -1893,16 +2081,24 @@ def watch_routes(history, directory, config):
 
     def watch():
         nonlocal previous
+        next_sample = monotonic()
         next_check = monotonic() + NETWORK_CHECK_INTERVAL
         recovering_until = 0
         next_report = monotonic() + 60
         while not stop.wait(1):
             history.check_progress()
+            if monotonic() >= next_sample:
+                history.sample_load()
+                next_sample = monotonic() + 2
             if history.recheck.is_set():
                 history.recheck.clear()
                 recovering_until = monotonic() + NETWORK_CHECK_INTERVAL
             if monotonic() < recovering_until or monotonic() >= next_check:
-                history.refresh()
+                try:
+                    history.refresh()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    with history.lock:
+                        history.events["route_read_errors"] += 1
                 next_check = monotonic() + NETWORK_CHECK_INTERVAL
             if monotonic() >= next_report:
                 history.report()

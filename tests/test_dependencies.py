@@ -12,7 +12,7 @@ from pathlib import Path
 import socket
 from ssl import MemoryBIO, PROTOCOL_TLS_CLIENT, SSLContext, SSLWantReadError, SSLCertVerificationError
 from tempfile import TemporaryDirectory
-from threading import Barrier, BoundedSemaphore, Event, Thread, active_count
+from threading import Barrier, Event, Thread, active_count
 from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
@@ -156,12 +156,16 @@ class DependencyTests(unittest.TestCase):
 
     def test_consuming_a_dial_result_closes_its_notification_socket(self):
         upstream = Mock()
-        with freedom.pending_tls_dial(lambda: upstream) as (ready, take):
+        history = freedom.RouteHistory()
+        ticket = history.admit((ip_address("192.0.2.1"), 443), "direct", 0)
+        with freedom.pending_tls_dial(lambda: upstream, history, ticket) as (ready, take):
             with freedom.DefaultSelector() as selector:
                 selector.register(ready, freedom.EVENT_READ)
                 self.assertTrue(selector.select(timeout=2))
             self.assertIs(take(), upstream)
             self.assertEqual(ready.fileno(), -1)
+        history.finish(ticket, True)
+        self.assertFalse(history.dialing)
 
     def test_relay_is_only_selected_by_the_authenticated_fallback(self):
         relay = freedom.Relay({
@@ -481,6 +485,93 @@ class DependencyTests(unittest.TestCase):
             self.assertFalse(history.timings)
             self.assertFalse(history.direct_services())
 
+    def test_load_limits_new_work_and_recovers_gradually(self):
+        endpoint = ip_address("192.0.2.1"), 443
+        for cpu, memory, spare in ((0.95, None, None), (0, 16 * 1024**2, None), (0, None, 64)):
+            with self.subTest(cpu=cpu, memory=memory, spare=spare), \
+                    patch("freedom.monotonic", return_value=0) as clock, \
+                    patch("freedom.process_time", return_value=0) as usage, \
+                    patch("freedom.available_memory", return_value=memory) as ram, \
+                    patch("freedom.spare_descriptors", return_value=spare) as sockets, \
+                    patch("freedom.tcp_counters", side_effect=OSError):
+                history = freedom.RouteHistory()
+                flow = freedom.TLSTransfer(endpoint, 2048, 2048)
+                history.record(flow, 0.02, 0)
+                clock.return_value = 1
+                usage.return_value = cpu
+                history.sample_load()
+                reduced = history.capacity
+                self.assertLess(reduced, freedom.HANDSHAKE_LIMIT)
+                self.assertGreaterEqual(reduced, 4)
+                retries = [history.admit((endpoint[0], 1000 + i), "relay", 0) for i in range(freedom.RETRY_LIMIT)]
+                self.assertLess(sum(map(bool, retries)), freedom.RETRY_LIMIT)
+                self.assertTrue(history.admit(endpoint, "direct", 0))
+                self.assertEqual(history.direct_services(), {endpoint})
+                ram.return_value = sockets.return_value = None
+                for _ in range(freedom.HANDSHAKE_LIMIT):
+                    clock.return_value += 1
+                    previous = history.capacity
+                    history.sample_load()
+                    self.assertLessEqual(history.capacity, previous + 4)
+                self.assertEqual(history.capacity, freedom.HANDSHAKE_LIMIT)
+
+    def test_transient_loss_and_local_failure_rates_expire(self):
+        endpoint = ip_address("192.0.2.1"), 443
+        other = endpoint[0], 8443
+        with patch("freedom.monotonic", return_value=10) as clock, \
+                patch("freedom.tcp_counters", side_effect=[(100, 10), (110, 11), (210, 20), (0, 0)]), \
+                patch("freedom.available_memory", side_effect=ValueError), \
+                patch("freedom.spare_descriptors", side_effect=OSError):
+            history = freedom.RouteHistory()
+            history.record(freedom.TLSTransfer(endpoint, 2048, 2048), 0.01, 0)
+            fast = history.timeouts(endpoint)
+            history.sample_load()
+            history.sample_load()
+            self.assertEqual(history.timeouts(endpoint), fast)
+            history.sample_load()
+            self.assertGreater(history.timeouts(endpoint)[1], fast[1])
+            clock.return_value += 7
+            history.sample_load()
+            self.assertEqual(history.timeouts(endpoint), fast)
+            self.assertEqual(history.events["retransmit_windows"], 1)
+            for success in (False, True, False, True):
+                history.finish(history.admit(endpoint, "direct", 0), success)
+            self.assertLess(history.timeouts(endpoint)[0], history.timeouts(other)[0])
+            clock.return_value += 21
+            self.assertEqual(history.timeouts(endpoint), history.timeouts(other))
+
+    def test_native_load_samples(self):
+        self.assertGreaterEqual(freedom.available_memory(), 0)
+        self.assertTrue(all(value >= 0 for value in freedom.tcp_counters()))
+        if freedom.os.name == "posix":
+            spare = freedom.spare_descriptors()
+            self.assertTrue(spare is None or spare > 0)
+            with patch("resource.getrlimit", return_value=(256, 256)), \
+                    patch("freedom.os.listdir", side_effect=OSError(freedom.errno.EMFILE, "full")):
+                self.assertEqual(freedom.spare_descriptors(), 0)
+
+    def test_route_monitor_retries_after_an_unreadable_snapshot(self):
+        history = freedom.RouteHistory()
+        history.recheck.set()
+        stop = Mock()
+        stop.wait.side_effect = [False, False, True]
+        with TemporaryDirectory() as directory, patch("freedom.Event", return_value=stop), \
+                patch.object(history, "sample_load"), patch.object(history, "report"), \
+                patch("freedom.existing_route_prefixes", side_effect=[OSError, []]), \
+                freedom.watch_routes(history, directory, {"route": {"rules": [{"action": "sniff"}]}}):
+            pass
+        self.assertEqual(history.events["route_read_errors"], 1)
+        self.assertEqual(history.generation, 1)
+
+    def test_missing_dynamic_rule_file_preserves_the_initial_config(self):
+        history = freedom.RouteHistory()
+        config = {"route": {"rules": [{"action": "sniff"}]}}
+        with TemporaryDirectory() as directory, patch("freedom.sys.platform", "darwin"), \
+                patch.object(Path, "write_text", side_effect=OSError), patch.object(history, "report"), \
+                freedom.watch_routes(history, directory, config) as result:
+            self.assertIs(result, config)
+            self.assertEqual(history.events["service_rules_unavailable"], 1)
+
     def test_parallel_fallback_vetoes_a_shared_destination_until_it_closes(self):
         endpoint = ip_address("8.8.8.8"), 443
         history = freedom.RouteHistory()
@@ -553,74 +644,201 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertFalse(history.transfers)
 
+    def test_recovery_before_cooldown_expires_without_a_route_change(self):
+        history = freedom.RouteHistory()
+        address = ip_address("192.0.2.1")
+        hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+        upstream, peer = socket.socketpair()
+        paths = []
+
+        def connect(_handler, _host, _port, path, _timeout):
+            paths.append(path)
+            if len(paths) <= 4:
+                raise ConnectionRefusedError
+            peer.sendall(b"ready")
+            return Mock(sock=upstream, close=upstream.close)
+
+        with upstream, peer, patch.object(freedom, "relay_address", return_value=address), \
+                patch.object(freedom.TLSFallbackHandler, "connect_egress", connect), \
+                freedom.adaptive_tls_listener(history=history) as (port, _, secret):
+            auth = b64encode(f"freedom:{secret}".encode()).decode()
+            for expected in (b"", b"", b"ready"):
+                with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as client:
+                    client.set_tunnel(str(address), 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+                    client.connect()
+                    client.sock.sendall(hello)
+                    self.assertEqual(read_bytes(client.sock, 5), expected)
+            self.assertEqual(paths, ["direct", "fragmented"] * 2 + ["direct"])
+            self.assertFalse(history.probes)
+
     def test_cooldowns_are_per_path_and_reset_after_recovery_or_route_change(self):
         history = freedom.RouteHistory()
         endpoint = ip_address("192.0.2.1"), 443
         with patch("freedom.monotonic", return_value=10) as clock:
             for _ in range(2):
-                self.assertTrue(history.admit(endpoint, "direct", 0))
-                history.finish(endpoint, "direct", 0, False)
+                ticket = history.admit(endpoint, "direct", 0)
+                self.assertTrue(ticket)
+                history.finish(ticket, False)
             self.assertFalse(history.admit(endpoint, "direct", 0))
             self.assertTrue(history.admit((endpoint[0], 8443), "direct", 0))
-            self.assertTrue(history.admit(endpoint, "fragmented", 0))
-            history.finish(endpoint, "fragmented", 0, True)
+            ticket = history.admit(endpoint, "fragmented", 0)
+            self.assertTrue(ticket)
+            history.finish(ticket, True)
             clock.return_value += 1
-            self.assertTrue(history.admit(endpoint, "direct", 0))
+            ticket = history.admit(endpoint, "direct", 0)
+            self.assertTrue(ticket)
             self.assertFalse(history.admit(endpoint, "direct", 0))
-            history.finish(endpoint, "direct", 0, False)
+            history.finish(ticket, False)
             clock.return_value += 1
             self.assertFalse(history.admit(endpoint, "direct", 0))
             clock.return_value += 1
-            self.assertTrue(history.admit(endpoint, "direct", 0))
-            history.finish(endpoint, "direct", 0, True)
+            ticket = history.admit(endpoint, "direct", 0)
+            self.assertTrue(ticket)
+            history.finish(ticket, True)
             self.assertFalse(history.failures)
             self.assertEqual(history.events["paths_recovered"], 1)
             for _ in range(2):
-                self.assertTrue(history.admit(endpoint, "relay", 0))
-                history.finish(endpoint, "relay", 0, False)
+                ticket = history.admit(endpoint, "relay", 0)
+                self.assertTrue(ticket)
+                history.finish(ticket, False)
             self.assertFalse(history.admit(endpoint, "relay", 0))
-            self.assertTrue(history.admit(endpoint, "fragmented", 0))
+            ticket = history.admit(endpoint, "fragmented", 0)
+            self.assertTrue(ticket)
             with patch("freedom.existing_route_prefixes", return_value=[]):
                 history.refresh()
-            history.finish(endpoint, "fragmented", 0, False)
+            history.finish(ticket, False)
             self.assertEqual(history.retry_count, 0)
             self.assertFalse(history.failures)
-            self.assertTrue(history.admit(endpoint, "relay", 1))
-            history.finish(endpoint, "relay", 1, None)
+            ticket = history.admit(endpoint, "relay", 1)
+            self.assertTrue(ticket)
+            history.finish(ticket, None)
             self.assertFalse(history.failures)
+
+    def test_only_the_probe_owner_can_release_it_or_change_its_result(self):
+        history = freedom.RouteHistory()
+        endpoint = ip_address("192.0.2.1"), 443
+        with patch("freedom.monotonic", return_value=10) as clock:
+            cancelled, late, first, second = [history.admit(endpoint, "direct", 0) for _ in range(4)]
+            history.finish(first, False)
+            history.finish(second, False)
+            probe = history.admit(endpoint, "direct", 0, recover=True)
+            self.assertTrue(probe)
+            clock.return_value += 1
+            history.finish(cancelled, None)
+            self.assertFalse(history.admit(endpoint, "direct", 0))
+            history.finish(probe, False)
+            self.assertFalse(history.admit(endpoint, "direct", 0, recover=True))
+            clock.return_value += 0.25
+            new = history.admit(endpoint, "direct", 0, recover=True)
+            self.assertTrue(new)
+            history.finish(new, True)
+            history.finish(late, False)
+            self.assertFalse(history.failures)
+            self.assertFalse(history.active)
+
+    def test_new_connections_can_share_the_result_of_a_pending_recovery(self):
+        history = freedom.RouteHistory()
+        endpoint = ip_address("192.0.2.1"), 443
+        for _ in range(2):
+            history.finish(history.admit(endpoint, "direct", 0), False)
+        probe = history.admit(endpoint, "direct", 0, recover=True)
+        waiting = Event()
+        wait_for = history.lock.wait_for
+
+        def wait(*args, **kwargs):
+            waiting.set()
+            return wait_for(*args, **kwargs)
+
+        with patch.object(history.lock, "wait_for", side_effect=wait), ThreadPoolExecutor(1) as pool:
+            client = pool.submit(history.admit, endpoint, "direct", 0, recover=True)
+            self.assertTrue(waiting.wait(2))
+            self.assertFalse(client.done())
+            history.finish(probe, True)
+            ticket = client.result(timeout=1)
+            self.assertTrue(ticket)
+            history.finish(ticket, True)
+        self.assertFalse(history.active)
+        self.assertEqual(history.events["early_probes"], 1)
+
+    def test_one_destination_cannot_consume_the_retry_budget(self):
+        history = freedom.RouteHistory()
+        address = ip_address("192.0.2.1")
+        with patch("freedom.monotonic", return_value=1) as clock:
+            tickets = [history.admit((address, 443), "relay", 0) for _ in range(freedom.RETRY_LIMIT)]
+            self.assertEqual(sum(map(bool, tickets)), freedom.ENDPOINT_RETRY_LIMIT)
+            clock.return_value += 1
+            self.assertFalse(history.admit((address, 443), "fragmented", 0))
+            other = history.admit((address, 8443), "fragmented", 0)
+            self.assertTrue(other)
+            for ticket in filter(None, tickets):
+                history.finish(ticket, None)
+                history.finish(ticket, None)
+            self.assertEqual(history.retry_count, 1)
+            for _ in range(freedom.ENDPOINT_RETRY_LIMIT):
+                history.finish(history.admit((address, 443), "fragmented", 0), True)
+            self.assertFalse(history.admit((address, 443), "relay", 0))
+            self.assertTrue(history.admit((address, 8443), "relay", 0))
 
     def test_retry_burst_is_bounded_without_throttling_first_attempts(self):
         history = freedom.RouteHistory()
         endpoint = ip_address("192.0.2.1"), 443
         with patch("freedom.monotonic", return_value=1) as clock, ThreadPoolExecutor(max_workers=12) as pool:
-            admitted = list(pool.map(lambda _: history.admit(endpoint, "relay", 0), range(500)))
-            self.assertEqual(sum(admitted), freedom.RETRY_LIMIT)
+            attempts = pool.map(lambda i: history.admit((endpoint[0], 1000 + i), "relay", 0), range(500))
+            admitted = list(filter(None, attempts))
+            self.assertEqual(len(admitted), freedom.RETRY_LIMIT)
             self.assertTrue(history.admit(endpoint, "direct", 0))
-            history.finish(endpoint, "relay", 0, None)
+            history.finish(admitted.pop(), None)
             self.assertFalse(history.admit(endpoint, "fragmented", 0))
             clock.return_value += 1
-            self.assertTrue(history.admit(endpoint, "fragmented", 0))
+            ticket = history.admit(endpoint, "fragmented", 0)
+            self.assertTrue(ticket)
             self.assertFalse(history.admit(endpoint, "relay", 0))
-            history.finish(endpoint, "fragmented", 0, None)
-            for _ in range(freedom.RETRY_LIMIT - 1):
-                history.finish(endpoint, "relay", 0, None)
+            history.finish(ticket, None)
+            for ticket in admitted:
+                history.finish(ticket, None)
             self.assertEqual(history.retry_count, 0)
 
     def test_slow_losing_dial_holds_its_worker_slot_until_it_really_finishes(self):
         release = Event()
-        slots = BoundedSemaphore(1)
+        history = freedom.RouteHistory()
+        address = ip_address("192.0.2.1")
 
         def slow_dial():
             release.wait(5)
 
         try:
-            with freedom.pending_tls_dial(slow_dial, slots):
-                pass
-            with freedom.pending_tls_dial(lambda: self.fail("extra dial"), slots) as result:
-                self.assertEqual(result, (None, None))
+            with patch("freedom.ENDPOINT_RETRY_LIMIT", 1), patch("freedom.monotonic", return_value=1) as clock:
+                ticket = history.admit((address, 443), "relay", 0)
+                with freedom.pending_tls_dial(slow_dial, history, ticket):
+                    pass
+                history.finish(ticket, None)
+                clock.return_value += 1
+                retry = history.admit((address, 443), "fragmented", 0)
+                with freedom.pending_tls_dial(lambda: self.fail("extra dial"), history, retry) as result:
+                    self.assertEqual(result, (None, None))
+                history.finish(retry, None)
+                other = history.admit((address, 8443), "relay", 0)
+                with freedom.pending_tls_dial(lambda: None, history, other) as (ready, _):
+                    self.assertIsNotNone(ready)
+                history.finish(other, None)
         finally:
             release.set()
-        self.assertTrue(slots.acquire(timeout=3))
+        deadline = monotonic() + 3
+        while history.dialing and monotonic() < deadline:
+            sleep(0.01)
+        self.assertFalse(history.dialing)
+
+    def test_dial_resource_failures_return_the_worker_slot(self):
+        history = freedom.RouteHistory()
+        endpoint = ip_address("192.0.2.1"), 443
+        for name, error in (("socket.socketpair", OSError), ("Thread.start", RuntimeError)):
+            ticket = history.admit(endpoint, "relay", 0)
+            with self.subTest(name=name), patch("freedom." + name, side_effect=error), \
+                    freedom.pending_tls_dial(lambda: None, history, ticket) as result:
+                self.assertEqual(result, (None, None))
+                self.assertFalse(history.dialing)
+            history.finish(ticket, None)
+            self.assertFalse(history.failures)
 
     def test_burst_waits_in_the_listen_queue_until_a_handshake_slot_is_free(self):
         with patch("freedom.HANDSHAKE_LIMIT", 2), freedom.adaptive_tls_listener() as (port, _, secret), \
@@ -716,7 +934,7 @@ class DependencyTests(unittest.TestCase):
     def test_pending_backup_dial_does_not_delay_ready_direct_tls(self):
         hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
         response = b"direct response"
-        for delayed_path in ("fragmented", "relay", "lookup"):
+        for delayed_path in ("fragmented", "relay", "lookup", "status"):
             history = freedom.RouteHistory()
             with self.subTest(path=delayed_path):
                 backup_started = Event()
@@ -741,11 +959,22 @@ class DependencyTests(unittest.TestCase):
                         return None
                     return host
 
+                class Relay:
+                    ipv4_only = False
+
+                    @property
+                    def available(self):
+                        if delayed_path == "status":
+                            origin.sendall(response)
+                            backup_started.set()
+                            raise OSError("status unavailable")
+                        return True
+
                 with direct, origin, backup, backup_peer, \
                         patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
-                        patch("freedom.DIRECT_TLS_TIMEOUT", 0.3), \
+                        patch("freedom.DIRECT_TLS_TIMEOUT", 2 if delayed_path == "status" else 0.3), \
                         patch("freedom.relay_destination", side_effect=resolve), \
-                        freedom.adaptive_tls_listener(Mock(ipv4_only=False), history=history) as (port, _, secret), \
+                        freedom.adaptive_tls_listener(Relay(), history=history) as (port, _, secret), \
                         closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
                     auth = b64encode(f"freedom:{secret}".encode()).decode()
                     client.set_tunnel("8.8.8.8", 443, headers={"Proxy-Authorization": f"Basic {auth}"})
@@ -755,7 +984,8 @@ class DependencyTests(unittest.TestCase):
                     try:
                         self.assertEqual(read_bytes(origin, len(hello)), hello)
                         self.assertTrue(backup_started.wait(timeout=6))
-                        origin.sendall(response)
+                        if delayed_path != "status":
+                            origin.sendall(response)
                         client.sock.settimeout(1)
                         self.assertEqual(read_bytes(client.sock, len(response)), response)
                         pending = "fragmented" if delayed_path == "fragmented" else "relay"
@@ -763,7 +993,7 @@ class DependencyTests(unittest.TestCase):
                         self.assertEqual(history.retry_count, 0)
                     finally:
                         release_backup.set()
-                    if delayed_path != "lookup":
+                    if delayed_path in ("fragmented", "relay"):
                         backup_peer.settimeout(3)
                         self.assertEqual(backup_peer.recv(1), b"")
 
