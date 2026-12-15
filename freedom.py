@@ -558,6 +558,7 @@ class RouteHistory:
         self.probes = set()
         self.active = {}
         self.handshakes = 0
+        self.handshake_load = Counter()
         self.capacity = HANDSHAKE_LIMIT
         self.cpu_sample = monotonic(), process_time()
         self.tcp_sample = None
@@ -580,19 +581,23 @@ class RouteHistory:
         now, cpu = monotonic(), process_time()
         then, previous = self.cpu_sample
         self.cpu_sample = now, cpu
-        target = HANDSHAKE_LIMIT
-        if now - then >= 0.5 and cpu - previous > 0.8 * (now - then):
-            target //= 2
+        busy_cpu = now - then >= 0.5 and cpu - previous > 0.8 * (now - then)
+        ceiling = HANDSHAKE_LIMIT
         if memory is not None:
-            target = min(target, memory // (4 * 1024 * 1024))
+            ceiling = min(ceiling, memory // (4 * 1024 * 1024))
         if spare is not None:
-            target = min(target, spare // 8)
+            ceiling = min(ceiling, spare // 8)
         with self.lock:
-            if len(self.transfers) >= 1024:
-                target = min(target, HANDSHAKE_LIMIT // 2)
-            capacity = min(HANDSHAKE_LIMIT, self.capacity + 4, max(4, target))
+            target = HANDSHAKE_LIMIT
+            if busy_cpu or len(self.transfers) >= 1024:
+                # Drain gradually and leave room for a new peer. Resource ceilings still apply immediately.
+                busy = max(sum(self.handshake_load.values()), self.direct_workers())
+                target = max(HANDSHAKE_LIMIT // 2, self.capacity - 4, min(self.capacity, busy + 1))
+            capacity = min(target, self.capacity + 4, max(4, ceiling))
             if capacity < self.capacity:
                 self.events["capacity_reductions"] += 1
+            elif capacity > self.capacity:
+                self.lock.notify_all()
             self.capacity = capacity
             if tcp and self.tcp_sample:
                 sent, repeated = (new - old for new, old in zip(tcp, self.tcp_sample))
@@ -651,9 +656,11 @@ class RouteHistory:
         # Lend spare slots to small bursts, keeping the last few for unseen peers.
         return not recovering and own < reserve and total < self.capacity - max(1, reserve // 4)
 
+    def direct_workers(self):
+        return sum(count for (_, direct), count in self.dialing.items() if direct)
+
     def direct_available(self, endpoint):
-        total = sum(count for (_, direct), count in self.dialing.items() if direct)
-        return self.handshake_available(total, self.dialing[endpoint, True], endpoint)
+        return self.handshake_available(self.direct_workers(), self.dialing[endpoint, True], endpoint)
 
     def wait_for_client(self, check_client, ready, timeout):
         if check_client is None:
@@ -1200,14 +1207,18 @@ def sing_box_config(proxy_only, tls_mode="records", system_routes=(), *, relay=N
 
 def read_tls_start(stream):
     header = stream.read(5)
-    if len(header) != 5 or header[:2] != b"\x16\x03":
+    if len(header) < 5 and header.startswith(b"\x16"):
+        return b"", False
+    if header[:2] != b"\x16\x03":
         return header, False
     length = int.from_bytes(header[3:5], "big")
     if not 4 <= length <= 16384:
         return header, False
     payload = stream.read(length)
+    if len(payload) != length:
+        return b"", False
     # Retry only a complete ClientHello by itself, keeping early data out of retries.
-    replayable = len(payload) == length and payload[0] == 1 and int.from_bytes(payload[1:4], "big") == length - 4
+    replayable = payload[0] == 1 and int.from_bytes(payload[1:4], "big") == length - 4
     return header + payload, replayable
 
 
@@ -1709,16 +1720,38 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
 
 class TLSFallbackServer(ThreadingHTTPServer):
     request_queue_size = socket.SOMAXCONN
+    accept_wait_since = None
+
+    def reader_reserve(self):
+        return min(HANDSHAKE_LIMIT, 2 * self.history.capacity)
+
+    def record_wait(self, started):
+        events = self.history.events
+        events["max_queue_ms"] = max(events["max_queue_ms"], int((monotonic() - started) * 1000))
 
     def get_request(self):
         # Leave bursts in the listen queue while still letting serve_forever notice shutdown.
         history = self.history
         with history.lock:
             def available():
-                return history.handshakes - len(self.waiting) < history.capacity
+                # Bound readers separately so unfinished CONNECTs and hellos cannot take dial slots.
+                unclassified = history.handshakes - len(self.peers)
+                reading = unclassified + sum(peer is None for peer in self.waiting.values())
+                reserve = self.reader_reserve()
+                readers = reserve + history.capacity // 4
+                # The previous queue can still be draining after a capacity reduction.
+                return reading < readers and history.handshakes < readers + history.capacity + reserve
 
-            if not history.lock.wait_for(available, timeout=0.1):
-                raise BlockingIOError
+            if not available():
+                if self.accept_wait_since is None:
+                    self.accept_wait_since = monotonic()
+                    history.events["accept_waits"] += 1
+                if not history.lock.wait_for(available, timeout=0.1):
+                    self.record_wait(self.accept_wait_since)
+                    raise BlockingIOError
+            if self.accept_wait_since is not None:
+                self.record_wait(self.accept_wait_since)
+                self.accept_wait_since = None
             history.handshakes += 1
         try:
             return super().get_request()
@@ -1742,39 +1775,32 @@ class TLSFallbackServer(ThreadingHTTPServer):
             return not own or not any(other and self.load[other] < own and eligible(other)
                                       for other in self.waiting.values())
 
-        def available():
-            return self.loop is None or (history.handshakes - len(self.waiting) < history.capacity
-                                         and peer_available())
-
         with history.lock:
-            queued = not peer_available()
-            # Bound the backlog after identifying the peer. A full queue must
-            # still let the listener classify the next authenticated CONNECT.
-            # Keep room for bursts during a load reduction. Waiting sockets
-            # still count against a smaller budget under descriptor pressure.
-            limit = history.capacity + min(HANDSHAKE_LIMIT, 2 * history.capacity)
-            overflow = queued and (len(self.waiting) >= limit
-                                   or sum(peer == endpoint for peer in self.peers.values()) >= limit)
+            limit = history.capacity + self.reader_reserve()
+            overflow = not peer_available() and (len(self.waiting) >= limit
+                                                 or sum(peer == endpoint for peer in self.peers.values()) >= limit)
             if overflow:
                 history.events["queue_overflows"] += 1
             else:
                 self.peers[request] = endpoint
-                if queued:
-                    self.waiting[request] = None
-                    history.lock.notify_all()
-                else:
-                    self.load[endpoint] += 1
+                self.waiting[request] = None
 
         if overflow:
             handler.send_error(503)
             return None, False
         handler.send_response_only(200, "Connection established")
         handler.end_headers()
-        # Read even when queued so a disconnect is visible behind the ClientHello.
         hello, replayable = read_tls_start(handler.rfile)
-        if queued and hello:
-            with history.lock:
-                self.waiting[request] = endpoint
+        if not hello:
+            return None, False
+        with history.lock:
+            self.waiting[request] = endpoint
+            if self.accept_wait_since is not None:
+                history.lock.notify_all()
+            if not peer_available():
+                def available():
+                    return self.loop is None or peer_available()
+
                 check = handler.check_client if replayable else None
                 started = monotonic()
                 try:
@@ -1782,12 +1808,11 @@ class TLSFallbackServer(ThreadingHTTPServer):
                         history.events["queue_timeouts"] += 1
                         raise TimeoutError
                 finally:
-                    elapsed = int((monotonic() - started) * 1000)
-                    history.events["max_queue_ms"] = max(history.events["max_queue_ms"], elapsed)
-                del self.waiting[request]
-                self.load[endpoint] += 1
-        if self.loop is None:
-            raise ConnectionAbortedError
+                    self.record_wait(started)
+            if self.loop is None:
+                raise ConnectionAbortedError
+            del self.waiting[request]
+            self.load[endpoint] += 1
         return hello, replayable
 
     def release_handshake(self, request=None):
@@ -1812,7 +1837,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
         self.handoff = Lock()
         self.streams = set()
         self.peers = {}
-        self.load = Counter()
+        self.load = self.history.handshake_load
         self.waiting = {}
 
         def accept():

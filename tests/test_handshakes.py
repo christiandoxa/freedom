@@ -29,12 +29,12 @@ class HandshakeTests(unittest.TestCase):
         self.backend.listen(64)
         self.backend.settimeout(2)
 
-    def client(self, target):
+    def client(self, target, hello=HELLO):
         auth = b64encode(f"freedom:{self.secret}".encode()).decode()
         client = self.stack.enter_context(closing(HTTPConnection("127.0.0.1", self.port, timeout=1)))
         client.set_tunnel("192.0.2.1", target, headers={"Proxy-Authorization": f"Basic {auth}"})
         client.connect()
-        client.sock.sendall(HELLO)
+        client.sock.sendall(hello)
         return client
 
     def accept_direct(self, target, path="direct"):
@@ -83,6 +83,7 @@ class HandshakeTests(unittest.TestCase):
             self.assertTrue(self.history.lock.wait_for(
                 lambda: not self.history.handshakes and not self.history.dialing, timeout=2))
         self.assertFalse(self.history.active or self.history.probes)
+        self.assertFalse(self.history.handshake_load)
         self.assertFalse(self.history.events["busy_workers"])
 
     def check_recovery(self, *counts):
@@ -120,6 +121,74 @@ class HandshakeTests(unittest.TestCase):
 
     def test_two_busy_queues_do_not_block_a_fresh_destination(self):
         self.check_recovery(48, 48)
+
+    def test_incomplete_hellos_leave_room_for_a_fresh_connection(self):
+        clients = [self.client(port, HELLO[:size]) for port, size in enumerate((2, 1, 7) * 16, 400)]
+        self.check_fresh_connection()
+        self.apply_pressure()
+        self.assertEqual(self.history.capacity, 24)
+        self.check_fresh_connection()
+        clients[0].sock.sendall(HELLO[2:])
+        self.answer(self.accept_direct(400))
+        self.check_reply(clients[0])
+        self.close_pending(clients)
+        self.assertFalse(self.history.failures)
+        self.check_fresh_connection()
+
+    def apply_pressure(self, samples=7):
+        capacities = []
+        with patch("freedom.process_time", return_value=0.95), \
+                patch("freedom.available_memory", return_value=None), \
+                patch("freedom.spare_descriptors", return_value=None), \
+                patch("freedom.tcp_counters", return_value=None):
+            for _ in range(samples):
+                self.history.cpu_sample = monotonic() - 1, 0
+                self.history.sample_load()
+                capacities.append(self.history.capacity)
+        return capacities
+
+    def test_sustained_load_preserves_a_slot_while_capacity_decreases(self):
+        clients = []
+        for _ in range(24):
+            clients.append(self.client(443))
+            self.accept_direct(443)
+        self.assertEqual(self.apply_pressure(), [44, 40, 36, 32, 28, 25, 25])
+        self.check_fresh_connection()
+        self.close_pending(clients)
+        self.assertEqual(self.apply_pressure(1), [24])
+
+    def test_burst_during_capacity_drop_with_a_full_queue(self):
+        clients = self.recovering_clients([96])
+        self.apply_pressure()
+        self.assertEqual(self.history.capacity, 24)
+        for port in range(500, 512):
+            clients.append(self.client(port))
+            self.accept_direct(port)
+        self.assertEqual(self.history.handshakes, len(clients))
+        self.close_pending(clients)
+
+    def test_full_pool_classifies_new_connection_before_a_slot_opens(self):
+        self.history.capacity = 4
+        clients = []
+        for port in range(400, 404):
+            clients.append(self.client(port))
+            self.accept_direct(port)
+
+        queued = Event()
+        wait = self.history.wait_for_client
+
+        def observe(*args):
+            queued.set()
+            return wait(*args)
+
+        with patch.object(self.history, "wait_for_client", side_effect=observe):
+            fresh = self.client(8443)
+            self.assertTrue(queued.wait(1))
+            self.assertEqual(sum(self.history.dialing.values()), 4)
+            clients[0].close()
+            self.answer(self.accept_direct(8443))
+            self.check_reply(fresh)
+        self.close_pending(clients)
 
     def test_small_pool_does_not_serialize_a_usable_path_behind_one_probe(self):
         self.history.capacity = 4

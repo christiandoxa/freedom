@@ -963,7 +963,9 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(history.failures)
 
     def test_burst_waits_in_the_listen_queue_until_a_handshake_slot_is_free(self):
-        with patch("freedom.HANDSHAKE_LIMIT", 2), freedom.adaptive_tls_listener() as (port, _, secret), \
+        history = freedom.RouteHistory()
+        history.capacity = 2
+        with patch("freedom.HANDSHAKE_LIMIT", 2), freedom.adaptive_tls_listener(history=history) as (port, _, secret), \
                 ExitStack() as stack:
             auth = b64encode(f"freedom:{secret}".encode()).decode()
             request = f"CONNECT 192.0.2.1:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n".encode()
@@ -980,6 +982,8 @@ class DependencyTests(unittest.TestCase):
             clients[0].close()
             client.settimeout(5)
             self.assertEqual(read_bytes(client, 12), b"HTTP/1.0 200")
+            self.assertEqual(history.events["accept_waits"], 1)
+            self.assertGreaterEqual(history.events["max_queue_ms"], 150)
 
     def test_slow_destination_does_not_block_another_port_or_dial_cancelled_clients(self):
         address = ip_address("192.0.2.1")
