@@ -1396,22 +1396,32 @@ def relay_destination(host, hello, ipv4_only, excluded_routes):
                     return candidate
 
 
-class EgressConnection(HTTPConnection):
+class EgressSocket(socket.socket):
     cancelled = False
 
     def cancel(self):
         self.cancelled = True
-        stream = self.sock
-        if stream is not None:
-            # Wake the worker blocked reading the CONNECT response. It owns close().
-            with suppress(OSError):
-                stream.shutdown(socket.SHUT_RDWR)
+        with suppress(OSError):
+            self.shutdown(socket.SHUT_RDWR)
 
-    def send(self, data):
-        # Cancellation can precede HTTPConnection assigning its connected socket.
-        if self.cancelled:
+    def recv_into(self, *args):
+        # Shutdown alone may not wake a pending Windows read. Keep short waits
+        # inside the socket so a timeout never invalidates the buffered HTTP reader.
+        timeout = self.gettimeout()
+        deadline = monotonic() + timeout
+        try:
+            while not self.cancelled:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise socket.timeout
+                self.settimeout(min(0.05, remaining))
+                try:
+                    return super().recv_into(*args)
+                except socket.timeout:
+                    continue
             raise ConnectionAbortedError
-        super().send(data)
+        finally:
+            self.settimeout(timeout)
 
 
 class TLSFallbackHandler(BaseHTTPRequestHandler):
@@ -1427,27 +1437,33 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
     def cancel_dials(self):
         with self.dial_lock:
             opening, self.opening = self.opening, None
-        for connection in opening:
-            connection.cancel()
+        for stream in opening:
+            stream.cancel()
 
     def connect_egress(self, host, port, user, timeout):
-        connection = EgressConnection("127.0.0.1", self.server.egress_port, timeout=timeout)
+        connection = HTTPConnection("127.0.0.1", self.server.egress_port, timeout=timeout)
         token = b64encode(f"{user}:{self.server.secret}".encode("ascii")).decode("ascii")
+        authority = f"[{host}]" if ":" in host else host
+        connection.set_tunnel(authority, port, headers={"Proxy-Authorization": f"Basic {token}"})
         with self.dial_lock:
             if self.opening is None:
                 raise ConnectionAbortedError
-            self.opening.add(connection)
+            connection.sock = stream = EgressSocket()
+            self.opening.add(stream)
         try:
-            authority = f"[{host}]" if ":" in host else host
-            connection.set_tunnel(authority, port, headers={"Proxy-Authorization": f"Basic {token}"})
-            connection.connect()
+            stream.settimeout(timeout)
+            stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            stream.connect((connection.host, connection.port))
+            if stream.cancelled:
+                raise ConnectionAbortedError
+            connection._tunnel()
         except (OSError, HTTPException):
             connection.close()
             raise
         finally:
             with self.dial_lock:
                 if self.opening is not None:
-                    self.opening.discard(connection)
+                    self.opening.discard(stream)
         return connection
 
     def select_tls_stream(self, host, hello, candidates, dial, start, endpoint, generation):

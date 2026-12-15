@@ -142,3 +142,15 @@ class HandshakeTests(unittest.TestCase):
                 self.assertEqual(reply.read(2), b"ok")
             client.sock.shutdown(socket.SHUT_WR)
             self.assertEqual(reader.read(), data)
+
+    def test_cancel_during_partial_reply_when_shutdown_does_not_wake_read(self):
+        with patch.object(freedom.EgressSocket, "shutdown", return_value=None):
+            client = self.client(443)
+            stream = self.accept_direct(443)
+            stream.sendall(b"HTTP/1.1 20")
+            client.close()
+            with self.history.lock:
+                self.assertTrue(self.history.lock.wait_for(
+                    lambda: not self.history.handshakes and not self.history.dialing, timeout=1))
+            self.assertEqual(stream.recv(1), b"")
+        self.assertFalse(self.history.active or self.history.failures)
