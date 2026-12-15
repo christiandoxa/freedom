@@ -530,15 +530,18 @@ def tcp_counters():
     return int(values[names.index("OutSegs")]), int(values[names.index("RetransSegs")])
 
 
-def check_tls_client(client):
-    # Peek without consuming early data or blocking other clients on the history lock.
+def check_tls_client(client, stream=None, early=None):
+    # Keep watching for EOF behind early data, without sending it to competing paths.
     timeout = client.gettimeout()
     try:
         client.setblocking(False)
-        if not client.recv(1, socket.MSG_PEEK):
-            raise ConnectionAbortedError("Client closed during the TLS handshake.")
+        while client.recv(1, socket.MSG_PEEK):
+            if stream is None or len(early) >= 65536:
+                return False
+            early.extend(stream.read1(65536 - len(early)))
+        raise ConnectionAbortedError("Client closed during the TLS handshake.")
     except BlockingIOError:
-        pass
+        return True
     finally:
         client.settimeout(timeout)
 
@@ -632,16 +635,20 @@ class RouteHistory:
         # Reserve the last quarter for destinations with little or no usage.
         return total < limit - limit // 4 or own < max(1, limit // 16)
 
-    @property
-    def peer_limit(self):
-        return self.capacity - self.capacity // 4
+    def handshake_available(self, total, own):
+        # Share the pool until its last quarter, then admit only new destinations.
+        return total < self.capacity and (not own or total < self.capacity - self.capacity // 4)
 
-    def wait_for_client(self, client, ready, timeout):
-        if client is None:
+    def direct_available(self, endpoint):
+        total = sum(count for (_, direct), count in self.dialing.items() if direct)
+        return self.handshake_available(total, self.dialing[endpoint, True])
+
+    def wait_for_client(self, check_client, ready, timeout):
+        if check_client is None:
             return self.lock.wait_for(ready, timeout=timeout)
         deadline = monotonic() + timeout
         while True:
-            check_tls_client(client)
+            check_client()
             if ready():
                 return True
             remaining = deadline - monotonic()
@@ -649,7 +656,7 @@ class RouteHistory:
                 return False
             self.lock.wait_for(ready, timeout=min(0.05, remaining))
 
-    def admit(self, endpoint, path, generation, *, recover=False, deadline=None, client=None):
+    def admit(self, endpoint, path, generation, *, recover=False, deadline=None, check_client=None):
         with self.lock:
             key = endpoint, path
             now = monotonic()
@@ -660,7 +667,7 @@ class RouteHistory:
                 wait = min(3.5, wait + (0.5 if now < self.loss_until else 0))
                 if deadline is not None:
                     wait = min(wait, deadline - now)
-                self.wait_for_client(client, lambda: key not in self.probes or generation != self.generation, wait)
+                self.wait_for_client(check_client, lambda: key not in self.probes or generation != self.generation, wait)
                 now = monotonic()
             if deadline is not None and now >= deadline:
                 return None
@@ -701,17 +708,18 @@ class RouteHistory:
             (endpoint, path), _ = self.active[ticket]
             direct = path == "direct"
             peer = endpoint, direct
-            total = sum(count for (_, is_direct), count in self.dialing.items() if is_direct == direct)
             if direct:
-                if total >= HANDSHAKE_LIMIT or self.dialing[peer] >= self.peer_limit:
+                if not self.direct_available(endpoint):
                     return None
-            elif not self._retry_available(total, self.dialing[peer]):
-                return None
+            else:
+                total = sum(count for (_, is_direct), count in self.dialing.items() if not is_direct)
+                if not self._retry_available(total, self.dialing[peer]):
+                    return None
             self.dialing[peer] += 1
 
         def release():
             with self.lock:
-                if direct and self.dialing[peer] == self.peer_limit:
+                if direct and (not self.handshakes or not self.direct_available(endpoint)):
                     self.lock.notify_all()
                 self.dialing[peer] -= 1
                 if not self.dialing[peer]:
@@ -1237,7 +1245,7 @@ def pending_tls_dial(dial, history, ticket):
 
 
 def first_response(streams, client, timeout, *, wait_when_empty=False, dial_ready=(), partial_timeout=None,
-                   first_byte_deadline=None):
+                   first_byte_deadline=None, check_client=None):
     finish_by = monotonic() + timeout
     deadline = finish_by if first_byte_deadline is None else min(finish_by, first_byte_deadline)
     with DefaultSelector() as selector:
@@ -1255,10 +1263,9 @@ def first_response(streams, client, timeout, *, wait_when_empty=False, dial_read
                 if stream in dial_ready:
                     return stream, b""
                 if stream is client:
-                    if not client.recv(1, socket.MSG_PEEK):
-                        raise ConnectionAbortedError("Client closed during the TLS handshake.")
-                    # Leave early data queued for the selected connection.
-                    selector.unregister(client)
+                    watching = check_client() if check_client else check_tls_client(client)
+                    if not watching:
+                        selector.unregister(client)
                     continue
                 try:
                     data = stream.recv(16384)
@@ -1389,6 +1396,24 @@ def relay_destination(host, hello, ipv4_only, excluded_routes):
                     return candidate
 
 
+class EgressConnection(HTTPConnection):
+    cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+        stream = self.sock
+        if stream is not None:
+            # Wake the worker blocked reading the CONNECT response. It owns close().
+            with suppress(OSError):
+                stream.shutdown(socket.SHUT_RDWR)
+
+    def send(self, data):
+        # Cancellation can precede HTTPConnection assigning its connected socket.
+        if self.cancelled:
+            raise ConnectionAbortedError
+        super().send(data)
+
+
 class TLSFallbackHandler(BaseHTTPRequestHandler):
     timeout = 12
     disable_nagle_algorithm = True
@@ -1396,9 +1421,22 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def check_client(self):
+        return check_tls_client(self.connection, self.rfile, self.early)
+
+    def cancel_dials(self):
+        with self.dial_lock:
+            opening, self.opening = self.opening, None
+        for connection in opening:
+            connection.cancel()
+
     def connect_egress(self, host, port, user, timeout):
-        connection = HTTPConnection("127.0.0.1", self.server.egress_port, timeout=timeout)
+        connection = EgressConnection("127.0.0.1", self.server.egress_port, timeout=timeout)
         token = b64encode(f"{user}:{self.server.secret}".encode("ascii")).decode("ascii")
+        with self.dial_lock:
+            if self.opening is None:
+                raise ConnectionAbortedError
+            self.opening.add(connection)
         try:
             authority = f"[{host}]" if ":" in host else host
             connection.set_tunnel(authority, port, headers={"Proxy-Authorization": f"Basic {token}"})
@@ -1406,6 +1444,10 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
         except (OSError, HTTPException):
             connection.close()
             raise
+        finally:
+            with self.dial_lock:
+                if self.opening is not None:
+                    self.opening.discard(connection)
         return connection
 
     def select_tls_stream(self, host, hello, candidates, dial, start, endpoint, generation):
@@ -1437,11 +1479,11 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             relay_ready = relay_stream = None
 
             def launch(stack, path, connect, *, recover_by=None):
-                check_tls_client(self.connection)
+                self.check_client()
                 if path in attempts:
                     history.finish(attempts.pop(path)[0], False)
                 ticket = history.admit(endpoint, path, generation, recover=recover_by is not None,
-                                       deadline=recover_by, client=self.connection)
+                                       deadline=recover_by, check_client=self.check_client)
                 if ticket is None:
                     return None
                 attempts[path] = ticket, None
@@ -1461,7 +1503,8 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                     selected, response = first_response(candidates, self.connection, max(0, deadline - monotonic()),
                                                         wait_when_empty=retry, dial_ready=pending,
                                                         partial_timeout=partial_timeout,
-                                                        first_byte_deadline=first_byte_deadline)
+                                                        first_byte_deadline=first_byte_deadline,
+                                                        check_client=self.check_client)
                     if selected not in pending:
                         return selected, response
                     path, take = pending.pop(selected)
@@ -1564,10 +1607,13 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 history = self.server.history
                 generation = history.generation
                 address = relay_address(target.hostname, self.server.excluded_routes + history.system_routes)
-                hello, replayable = self.server.read_handshake(self.connection, self.rfile,
-                                                              (address or target.hostname, target.port))
+                self.early = bytearray()
+                hello, replayable = self.server.read_handshake(self, (address or target.hostname, target.port))
                 if not hello:
                     return
+                self.dial_lock = Lock()
+                self.opening = set()
+                connections.callback(self.cancel_dials)
                 candidates = {}
                 direct = None
 
@@ -1610,12 +1656,13 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 self.connection.sendall(response)
                 # Drain any bytes buffered past ClientHello once, only to the winner.
                 self.connection.setblocking(False)
-                if early := self.rfile.read1():
-                    selected.sendall(early)
+                self.early.extend(self.rfile.read1() or b"")
+                if self.early:
+                    selected.sendall(self.early)
                 observation = None
                 if (address is not None and response[:2] == b"\x16\x03"
                         and response[5:6] == b"\x02"):
-                    transfer = TLSTransfer(endpoint, len(hello) + len(early or b""), len(response),
+                    transfer = TLSTransfer(endpoint, len(hello) + len(self.early), len(response),
                                            direct=selected is direct)
                     observation = history, transfer, latency, generation
                 self.server.forward(self.connection, selected, observation)
@@ -1642,13 +1689,19 @@ class TLSFallbackServer(ThreadingHTTPServer):
             self.release_handshake()
             raise
 
-    def read_handshake(self, request, stream, endpoint):
-        history = self.history
+    def read_handshake(self, handler, endpoint):
+        history, request = self.history, handler.connection
 
         def peer_available():
-            limit = history.peer_limit
-            return (history.dialing[endpoint, True] < limit
-                    and sum(peer == endpoint for peer in self.peers.values()) < limit)
+            own = endpoint in self.peers.values()
+            if not history.handshake_available(len(self.peers), own) or not history.direct_available(endpoint):
+                return False
+            if not own or not self.waiting:
+                return True
+            # Lend idle shares, then favor the least busy destinations with a complete hello.
+            load = Counter(self.peers.values())
+            return not any(other and load[other] < load[endpoint] and history.direct_available(other)
+                           for other in self.waiting.values())
 
         def available():
             return self.loop is None or (history.handshakes - len(self.waiting) < history.capacity
@@ -1657,19 +1710,20 @@ class TLSFallbackServer(ThreadingHTTPServer):
         with history.lock:
             queued = not peer_available()
             if queued:
-                self.waiting.add(request)
+                self.waiting[request] = None
                 history.lock.notify_all()
             else:
                 self.peers[request] = endpoint
 
         # Read even when queued so a disconnect is visible behind the ClientHello.
-        hello, replayable = read_tls_start(stream)
+        hello, replayable = read_tls_start(handler.rfile)
         if queued and hello:
             with history.lock:
-                client = request if replayable else None
-                if not history.wait_for_client(client, available, request.gettimeout()):
+                self.waiting[request] = endpoint
+                check = handler.check_client if replayable else None
+                if not history.wait_for_client(check, available, request.gettimeout()):
                     raise TimeoutError
-                self.waiting.remove(request)
+                del self.waiting[request]
                 self.peers[request] = endpoint
         if self.loop is None:
             raise ConnectionAbortedError
@@ -1677,7 +1731,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
 
     def release_handshake(self, request=None):
         with self.history.lock:
-            self.waiting.discard(request)
+            self.waiting.pop(request, None)
             self.peers.pop(request, None)
             self.history.handshakes -= 1
             self.history.lock.notify_all()
@@ -1693,7 +1747,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
         self.handoff = Lock()
         self.streams = set()
         self.peers = {}
-        self.waiting = set()
+        self.waiting = {}
 
         def accept():
             try:

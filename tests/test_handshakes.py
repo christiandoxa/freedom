@@ -1,0 +1,144 @@
+"""Exercise the listener and its CONNECT sockets entirely on loopback."""
+
+from base64 import b64encode
+from contextlib import ExitStack, closing
+from http.client import HTTPConnection
+from ipaddress import ip_address
+import socket
+from threading import Event
+from time import monotonic
+import unittest
+from unittest.mock import patch
+
+import freedom
+
+
+HELLO = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+
+
+class HandshakeTests(unittest.TestCase):
+    def setUp(self):
+        self.history = freedom.RouteHistory()
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch("freedom.relay_address", lambda host, _: ip_address(host)))
+        self.port, egress, self.secret = self.stack.enter_context(
+            freedom.adaptive_tls_listener(history=self.history))
+        self.backend = self.stack.enter_context(socket.socket())
+        self.backend.bind(("127.0.0.1", egress))
+        self.backend.listen(64)
+        self.backend.settimeout(2)
+
+    def client(self, target):
+        auth = b64encode(f"freedom:{self.secret}".encode()).decode()
+        client = self.stack.enter_context(closing(HTTPConnection("127.0.0.1", self.port, timeout=1)))
+        client.set_tunnel("192.0.2.1", target, headers={"Proxy-Authorization": f"Basic {auth}"})
+        client.connect()
+        client.sock.sendall(HELLO)
+        return client
+
+    def accept_direct(self, target):
+        stream = self.stack.enter_context(self.backend.accept()[0])
+        stream.settimeout(1)
+        data = b""
+        while not data.endswith(b"\r\n\r\n"):
+            chunk = stream.recv(4096)
+            self.assertTrue(chunk)
+            data += chunk
+        self.assertTrue(data.startswith(f"CONNECT 192.0.2.1:{target} ".encode()))
+        self.assertIn(b"Basic " + b64encode(f"direct:{self.secret}".encode()), data)
+        return stream
+
+    def check_fresh_connection(self):
+        client = self.client(8443)
+        stream = self.accept_direct(8443)
+        stream.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        with stream.makefile("rb") as reader:
+            self.assertEqual(reader.read(len(HELLO)), HELLO)
+        stream.sendall(b"ok")
+        with client.sock.makefile("rb") as reader:
+            self.assertEqual(reader.read(2), b"ok")
+
+    def check_recovery(self, groups):
+        clients = []
+        for port in range(440, 440 + groups):
+            for path in ("direct", "fragmented"):
+                key = (ip_address("192.0.2.1"), port), path
+                self.history.failures[key] = (2, monotonic() + 30, 0, None)
+            clients.append(self.client(port))
+            self.accept_direct(port)
+            clients.extend(self.client(port) for _ in range(48 // groups - 1))
+        self.assertEqual(len(clients), 48)
+        self.check_fresh_connection()
+        self.assertEqual(self.history.events["early_probes"], groups)
+        for client in clients:
+            client.close()
+
+    def test_two_recovering_destinations_leave_room_for_new_connections(self):
+        self.check_recovery(2)
+
+    def test_three_recovering_destinations_leave_room_for_new_connections(self):
+        self.check_recovery(3)
+
+    def test_reduced_capacity_lends_idle_slots_and_prefers_the_less_busy_queue(self):
+        self.history.capacity = 8
+        clients = []
+        for port in (443, 443, 443, 443, 444, 444):
+            clients.append(self.client(port))
+            self.accept_direct(port)
+
+        queued = Event()
+        wait = self.history.wait_for_client
+
+        def observe(*args):
+            if waiting.call_count == 2:
+                queued.set()
+            return wait(*args)
+
+        with patch.object(self.history, "wait_for_client", side_effect=observe) as waiting:
+            clients.extend([self.client(443), self.client(444)])
+            self.assertTrue(queued.wait(1))
+            # Both spare slots remain available to new destinations.
+            for port in (445, 446):
+                clients.append(self.client(port))
+                self.accept_direct(port)
+            for client in clients[-2:]:
+                client.close()
+            clients[0].close()
+            self.accept_direct(444)
+            clients[1].close()
+            self.accept_direct(443)
+        for client in clients:
+            client.close()
+
+    def test_abandoned_connects_close_before_backend_responds(self):
+        clients, pending = [], []
+        for port in range(400, 448):
+            clients.append(self.client(port))
+            pending.append(self.accept_direct(port))
+        for client in clients[::2]:
+            client.sock.sendall(b"early data")
+        for client in clients:
+            client.close()
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(
+                lambda: not self.history.handshakes and not self.history.dialing, timeout=1))
+        for stream in pending:
+            self.assertEqual(stream.recv(1), b"")
+        self.assertFalse(self.history.active or self.history.failures)
+        self.check_fresh_connection()
+        self.assertFalse(self.history.events["busy_workers"])
+
+    def test_early_data_only_reaches_the_selected_stream_once(self):
+        client = self.client(443)
+        stream = self.accept_direct(443)
+        data = bytes(range(256)) * 300
+        client.sock.sendall(data)
+        stream.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        with stream.makefile("rb") as reader:
+            self.assertEqual(reader.read(len(HELLO)), HELLO)
+            stream.sendall(b"ok")
+            with client.sock.makefile("rb") as reply:
+                self.assertEqual(reply.read(2), b"ok")
+            client.sock.shutdown(socket.SHUT_WR)
+            self.assertEqual(reader.read(), data)
