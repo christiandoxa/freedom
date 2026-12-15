@@ -49,36 +49,105 @@ class HandshakeTests(unittest.TestCase):
         self.assertIn(b"Basic " + b64encode(f"direct:{self.secret}".encode()), data)
         return stream
 
-    def check_fresh_connection(self):
-        client = self.client(8443)
-        stream = self.accept_direct(8443)
+    def answer(self, stream):
         stream.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
         with stream.makefile("rb") as reader:
             self.assertEqual(reader.read(len(HELLO)), HELLO)
         stream.sendall(b"ok")
+
+    def check_reply(self, client):
         with client.sock.makefile("rb") as reader:
             self.assertEqual(reader.read(2), b"ok")
 
-    def check_recovery(self, groups):
+    def check_fresh_connection(self):
+        client = self.client(8443)
+        self.answer(self.accept_direct(8443))
+        self.check_reply(client)
+
+    def recovering_clients(self, counts):
         clients = []
-        for port in range(440, 440 + groups):
+        for port, count in enumerate(counts, 440):
             for path in ("direct", "fragmented"):
                 key = (ip_address("192.0.2.1"), port), path
                 self.history.failures[key] = (2, monotonic() + 30, 0, None)
             clients.append(self.client(port))
             self.accept_direct(port)
-            clients.extend(self.client(port) for _ in range(48 // groups - 1))
-        self.assertEqual(len(clients), 48)
-        self.check_fresh_connection()
-        self.assertEqual(self.history.events["early_probes"], groups)
-        for client in clients:
+            clients.extend(self.client(port) for _ in range(count - 1))
+        self.assertEqual(self.history.handshakes, sum(counts))
+        return clients
+
+    def close_pending(self, clients):
+        for client in reversed(clients):
             client.close()
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(
+                lambda: not self.history.handshakes and not self.history.dialing, timeout=2))
+        self.assertFalse(self.history.active or self.history.probes)
+        self.assertFalse(self.history.events["busy_workers"])
+
+    def check_recovery(self, *counts):
+        clients = self.recovering_clients(counts)
+        self.check_fresh_connection()
+        self.assertGreaterEqual(self.history.handshakes, len(clients))
+        self.assertEqual(self.history.events["early_probes"], len(counts))
+        self.close_pending(clients)
 
     def test_two_recovering_destinations_leave_room_for_new_connections(self):
-        self.check_recovery(2)
+        self.check_recovery(24, 24)
 
     def test_three_recovering_destinations_leave_room_for_new_connections(self):
-        self.check_recovery(3)
+        self.check_recovery(16, 16, 16)
+
+    def test_healthy_burst_runs_in_parallel_during_recovery(self):
+        slow = self.recovering_clients([36])
+        clients = [self.client(8443) for _ in range(12)]
+        # All twelve CONNECTs must reach the backend before we answer any.
+        streams = [self.accept_direct(8443) for _ in clients]
+        # Expired recovery waiters would otherwise make a serial listener pass.
+        self.assertEqual(self.history.handshakes, len(slow) + len(clients))
+        for stream in streams:
+            self.answer(stream)
+        for client in clients:
+            self.check_reply(client)
+        self.assertEqual(self.history.events["early_probes"], 1)
+        self.close_pending(slow)
+
+    def test_fresh_destination_before_the_old_queue_limit(self):
+        self.check_recovery(95)
+
+    def test_full_queue_does_not_block_a_fresh_destination(self):
+        self.check_recovery(96)
+
+    def test_two_busy_queues_do_not_block_a_fresh_destination(self):
+        self.check_recovery(48, 48)
+
+    def test_queue_limits_reject_only_excess_waiters(self):
+        self.history.capacity = 8
+        # Two active per recovering peer. Hit the peer limit and the shared limit.
+        for counts, port in (([16], 440), ([12, 8], 441)):
+            clients = self.recovering_clients(counts)
+            with self.assertRaisesRegex(OSError, "503"):
+                self.client(port)
+            self.check_fresh_connection()
+            self.close_pending(clients)
+        self.assertEqual(self.history.events["queue_overflows"], 2)
+
+    def test_borrowers_leave_capacity_for_new_destinations(self):
+        clients = []
+        for port in [443] * 36 + [444] * 9:
+            clients.append(self.client(port))
+            self.accept_direct(port)
+        queued = self.client(444)
+        for port in (445, 446, 447):
+            clients.append(self.client(port))
+            self.accept_direct(port)
+        self.assertEqual(sum(self.history.dialing.values()), self.history.capacity)
+        for client in clients[-4:]:
+            client.close()
+        self.answer(self.accept_direct(444))
+        self.check_reply(queued)
+        for client in clients:
+            client.close()
 
     def test_reduced_capacity_lends_idle_slots_and_prefers_the_less_busy_queue(self):
         self.history.capacity = 8

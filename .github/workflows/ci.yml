@@ -27,7 +27,7 @@ jobs:
       - run: python freedom.py --help
       - name: Test dependency prompts
         run: python -m unittest discover -s tests -p test_dependencies.py
-      - name: Test handshake capacity and cancellation on loopback
+      - name: Test handshake bursts, queue isolation, and cancellation on loopback
         run: python -m unittest discover -s tests -p test_handshakes.py -v
       - name: Provision the verified proxy backend
         shell: bash

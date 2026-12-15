@@ -635,13 +635,24 @@ class RouteHistory:
         # Reserve the last quarter for destinations with little or no usage.
         return total < limit - limit // 4 or own < max(1, limit // 16)
 
-    def handshake_available(self, total, own):
-        # Share the pool until its last quarter, then admit only new destinations.
-        return total < self.capacity and (not own or total < self.capacity - self.capacity // 4)
+    def handshake_available(self, total, own, endpoint):
+        if total >= self.capacity:
+            return False
+        if not own:
+            return True
+        reserve = self.capacity // 4
+        # Clients sharing one recovery check do not need the entire shared pool.
+        recovering = (endpoint, "direct") in self.probes
+        if recovering and own >= max(1, reserve):
+            return False
+        if total < self.capacity - reserve:
+            return True
+        # Lend spare slots to small bursts, keeping the last few for unseen peers.
+        return not recovering and own < reserve and total < self.capacity - max(1, reserve // 4)
 
     def direct_available(self, endpoint):
         total = sum(count for (_, direct), count in self.dialing.items() if direct)
-        return self.handshake_available(total, self.dialing[endpoint, True])
+        return self.handshake_available(total, self.dialing[endpoint, True], endpoint)
 
     def wait_for_client(self, check_client, ready, timeout):
         if check_client is None:
@@ -1618,8 +1629,6 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
 
         try:
             with ExitStack() as connections:
-                self.send_response_only(200, "Connection established")
-                self.end_headers()
                 history = self.server.history
                 generation = history.generation
                 address = relay_address(target.hostname, self.server.excluded_routes + history.system_routes)
@@ -1694,7 +1703,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
         history = self.history
         with history.lock:
             def available():
-                return history.handshakes < history.capacity + min(len(self.waiting), HANDSHAKE_LIMIT)
+                return history.handshakes - len(self.waiting) < history.capacity
 
             if not history.lock.wait_for(available, timeout=0.1):
                 raise BlockingIOError
@@ -1708,16 +1717,18 @@ class TLSFallbackServer(ThreadingHTTPServer):
     def read_handshake(self, handler, endpoint):
         history, request = self.history, handler.connection
 
+        def eligible(peer):
+            active = len(self.peers) - len(self.waiting)
+            return (history.handshake_available(active, self.load[peer], peer)
+                    and history.direct_available(peer))
+
         def peer_available():
-            own = endpoint in self.peers.values()
-            if not history.handshake_available(len(self.peers), own) or not history.direct_available(endpoint):
+            if not eligible(endpoint):
                 return False
-            if not own or not self.waiting:
-                return True
             # Lend idle shares, then favor the least busy destinations with a complete hello.
-            load = Counter(self.peers.values())
-            return not any(other and load[other] < load[endpoint] and history.direct_available(other)
-                           for other in self.waiting.values())
+            own = self.load[endpoint]
+            return not own or not any(other and self.load[other] < own and eligible(other)
+                                      for other in self.waiting.values())
 
         def available():
             return self.loop is None or (history.handshakes - len(self.waiting) < history.capacity
@@ -1725,12 +1736,26 @@ class TLSFallbackServer(ThreadingHTTPServer):
 
         with history.lock:
             queued = not peer_available()
-            if queued:
-                self.waiting[request] = None
-                history.lock.notify_all()
+            # Bound the backlog after identifying the peer. A full queue must
+            # still let the listener classify the next authenticated CONNECT.
+            limit = 2 * history.capacity
+            overflow = queued and (len(self.waiting) >= limit
+                                   or sum(peer == endpoint for peer in self.peers.values()) >= limit)
+            if overflow:
+                history.events["queue_overflows"] += 1
             else:
                 self.peers[request] = endpoint
+                if queued:
+                    self.waiting[request] = None
+                    history.lock.notify_all()
+                else:
+                    self.load[endpoint] += 1
 
+        if overflow:
+            handler.send_error(503)
+            return None, False
+        handler.send_response_only(200, "Connection established")
+        handler.end_headers()
         # Read even when queued so a disconnect is visible behind the ClientHello.
         hello, replayable = read_tls_start(handler.rfile)
         if queued and hello:
@@ -1740,15 +1765,19 @@ class TLSFallbackServer(ThreadingHTTPServer):
                 if not history.wait_for_client(check, available, request.gettimeout()):
                     raise TimeoutError
                 del self.waiting[request]
-                self.peers[request] = endpoint
+                self.load[endpoint] += 1
         if self.loop is None:
             raise ConnectionAbortedError
         return hello, replayable
 
     def release_handshake(self, request=None):
         with self.history.lock:
+            endpoint = self.peers.pop(request, None)
+            if endpoint is not None and request not in self.waiting:
+                self.load[endpoint] -= 1
+                if not self.load[endpoint]:
+                    del self.load[endpoint]
             self.waiting.pop(request, None)
-            self.peers.pop(request, None)
             self.history.handshakes -= 1
             self.history.lock.notify_all()
 
@@ -1763,6 +1792,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
         self.handoff = Lock()
         self.streams = set()
         self.peers = {}
+        self.load = Counter()
         self.waiting = {}
 
         def accept():
