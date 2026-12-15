@@ -56,7 +56,11 @@ Freedom tracks live TLS transfers until they close, including transfers beyond t
 
 Two failed attempts on the same IP, TCP port and path start a one-second cooldown. Further failures double it up to four seconds for direct TLS and 30 seconds for backup paths. If all paths are unavailable, one new connection can try direct TLS early. Other requests with no usable path can wait for that result. The wait limit varies from 1.5 to 3.5 seconds with recent latency and TCP retransmissions, capped by the remaining handshake time. Waiting clients can proceed as soon as the check succeeds. Canceled attempts cannot release a newer recovery check.
 
-The local TLS listener handles up to 48 handshakes at a time. Extra connections wait in the system listen queue. Automatic retries share a limit of 32 concurrent attempts and 32 starts per second. One IP and port can use at most eight of each across all backup paths. Freedom reserves the last quarter of each budget for destinations with little or no usage. This also applies to background workers that keep running after another path wins.
+The local TLS listener handles up to 48 active handshakes. Once the destination is known, a single host and port can use up to 36 of those slots at full capacity. The limit scales down under load. A bounded queue lets connections for other destinations start while a busy destination waits. Further arrivals wait in the system listen queue.
+
+While a TLS client waits for a slot or a recovery check, Freedom checks for disconnects at intervals of up to 50 ms. It checks again before starting a new connection. A connection attempt already in progress continues to count against its destination until the worker exits.
+
+Automatic retries share a limit of 32 concurrent attempts and 32 starts per second. One IP and port can use at most eight of each across all backup paths. Freedom reserves the last quarter of each budget for destinations with little or no usage. This also applies to background workers that keep running after another path wins.
 
 About every two seconds Freedom checks its CPU use, available memory, active TLS streams and, where available, spare file descriptors. It reduces the limits for new work under pressure and raises them gradually as capacity returns. Established streams stay open. Missing measurements are skipped. If the temporary rule file cannot be created, macOS and Windows keep the initial routing configuration.
 

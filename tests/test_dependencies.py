@@ -943,6 +943,25 @@ class DependencyTests(unittest.TestCase):
             history.finish(ticket, None)
             self.assertFalse(history.failures)
 
+    def test_cancelled_handshakes_leave_room_while_direct_workers_finish(self):
+        history = freedom.RouteHistory()
+        history.capacity = 4
+        address = ip_address("192.0.2.1")
+
+        def reserve(port):
+            ticket = history.admit((address, port), "direct", 0)
+            release = history.reserve_worker(ticket)
+            history.finish(ticket, None)
+            return release
+
+        with ExitStack() as workers:
+            for _ in range(3):
+                workers.callback(reserve(443))
+            self.assertIsNone(reserve(443))
+            workers.callback(reserve(8443))
+        self.assertFalse(history.dialing)
+        self.assertFalse(history.failures)
+
     def test_burst_waits_in_the_listen_queue_until_a_handshake_slot_is_free(self):
         with patch("freedom.HANDSHAKE_LIMIT", 2), freedom.adaptive_tls_listener() as (port, _, secret), \
                 ExitStack() as stack:
@@ -961,6 +980,79 @@ class DependencyTests(unittest.TestCase):
             clients[0].close()
             client.settimeout(5)
             self.assertEqual(read_bytes(client, 12), b"HTTP/1.0 200")
+
+    def test_slow_destination_does_not_block_another_port_or_dial_cancelled_clients(self):
+        address = ip_address("192.0.2.1")
+        hello = b"\x16\x03\x01\x00\x07\x01\x00\x00\x03abc"
+        for recovering in (False, True):
+            history = freedom.RouteHistory()
+            history.capacity = 8
+            if recovering:
+                for path in ("direct", "fragmented"):
+                    history.failures[((address, 443), path)] = (2, monotonic() + 30, 0, None)
+            started, resume = Event(), Event()
+            ports = []
+
+            def connect_egress(_handler, _host, port, _path, _timeout):
+                ports.append(port)
+                if port == 443:
+                    started.set()
+                    if not resume.wait(5):
+                        raise TimeoutError
+                upstream, origin = socket.socketpair()
+                stack.callback(origin.close)
+                origin.sendall(b"ok")
+                return Mock(sock=upstream, close=upstream.close)
+
+            def connect(port, send_hello=True):
+                client = stack.enter_context(closing(HTTPConnection("127.0.0.1", listener, timeout=1)))
+                client.set_tunnel(str(address), port, headers={"Proxy-Authorization": f"Basic {auth}"})
+                client.connect()
+                if send_hello:
+                    client.sock.sendall(hello)
+                return client
+
+            with self.subTest(recovering=recovering), patch("freedom.relay_address", return_value=address), \
+                    patch.object(freedom.TLSFallbackHandler, "connect_egress", connect_egress), \
+                    freedom.adaptive_tls_listener(history=history) as (listener, _, secret), ExitStack() as stack:
+                auth = b64encode(f"freedom:{secret}".encode()).decode()
+                try:
+                    lead = connect(443)
+                    self.assertTrue(started.wait(1))
+                    others = [connect(443, send_hello=recovering) for _ in range(history.capacity - 1)]
+                    self.assertEqual(read_bytes(connect(8443).sock, 2), b"ok")
+                    if recovering:
+                        for client in others:
+                            client.close()
+                        with history.lock:
+                            self.assertTrue(history.lock.wait_for(lambda: history.handshakes == 1, timeout=1))
+                    else:
+                        for client in others:
+                            client.sock.sendall(hello)
+                finally:
+                    resume.set()
+                self.assertEqual(read_bytes(lead.sock, 2), b"ok")
+                if not recovering:
+                    for client in others:
+                        self.assertEqual(read_bytes(client.sock, 2), b"ok")
+                with history.lock:
+                    self.assertTrue(history.lock.wait_for(lambda: not history.handshakes, timeout=1))
+                self.assertEqual(ports.count(443), 1 if recovering else history.capacity)
+                self.assertFalse(history.active or history.dialing or history.probes)
+
+    def test_checking_for_cancellation_preserves_early_data_and_socket_timeout(self):
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.settimeout(2)
+            freedom.check_tls_client(client)
+            peer.sendall(b"pending")
+            freedom.check_tls_client(client)
+            self.assertEqual(read_bytes(client, 7), b"pending")
+            peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(client.recv(1), b"")
+            with self.assertRaises(ConnectionAbortedError):
+                freedom.check_tls_client(client)
+            self.assertEqual(client.gettimeout(), 2)
 
     def test_only_half_closed_streams_expire_and_active_downloads_keep_draining(self):
         left, client = socket.socketpair()
