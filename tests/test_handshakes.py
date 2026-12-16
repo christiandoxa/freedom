@@ -175,7 +175,8 @@ class HandshakeTests(unittest.TestCase):
         endpoint = ip_address("192.0.2.1"), 443
         with patch("freedom.monotonic", return_value=10):
             self.history.note_short_wait(endpoint, 0, 9.95, False)
-            self.history.note_short_wait(endpoint, 0, 5, True)
+            self.history.note_short_wait(endpoint, 0, 5, False)
+            self.history.note_short_wait(endpoint, 0, 10 - freedom.DIRECT_TLS_TIMEOUT - 1, True)
             self.assertFalse(self.history.short_waits)
             for port in range(513):
                 self.history.note_short_wait((endpoint[0], port + 1), 0, 9.4, True)
@@ -186,6 +187,25 @@ class HandshakeTests(unittest.TestCase):
             self.history.refresh()
         self.history.note_short_wait(endpoint, 0, monotonic() - 0.5, True)
         self.assertFalse(self.history.short_waits)
+
+    def test_silent_retry_uses_client_deadline_until_direct_recovers(self):
+        endpoint = ip_address("192.0.2.1"), 443
+        self.relay.available = True
+        self.history.note_short_wait(endpoint, 0, monotonic() - 5, True)
+        self.history.note_short_wait(endpoint, 0, monotonic() - 8, True)
+        self.assertLess(self.history.short_waits[endpoint][1], 1)
+        self.assertFalse(self.history.failures)
+        started = monotonic()
+        client = self.client(443)
+        direct = self.accept_direct(443)
+        self.accept_direct(443, "fragmented")
+        self.accept_direct(443, "relay")
+        self.answer(direct)
+        self.check_reply(client)
+        self.close_pending([client])
+        # An overlapping client that gives up late must not undo the recovery.
+        self.history.note_short_wait(endpoint, 0, started, True)
+        self.assertFalse(self.history.short_waits or self.history.failures)
 
     def test_partial_tls_reply_does_not_teach_a_short_client_wait(self):
         client = self.client(443)

@@ -865,10 +865,17 @@ class RouteHistory:
         # A silent cancellation can suggest a client deadline, but is not a path failure.
         now = monotonic()
         elapsed = now - started
-        if not 0.25 <= elapsed <= 3.5:
+        if not 0.25 <= elapsed <= (DIRECT_TLS_TIMEOUT if tried_both else 3.5):
             return
         with self.lock:
             if generation != self.generation:
+                return
+            # A concurrent success supersedes a slower client's cancellation.
+            results = self.outcomes.get(endpoint)
+            if results and results[-1][1] and results[-1][0] >= started:
+                return
+            expires, previous, both = self.short_waits.get(endpoint, (0, 0, False))
+            if now < expires and previous < elapsed / 6 and (both or not tried_both):
                 return
             self.short_waits.pop(endpoint, None)
             if len(self.short_waits) >= 512:
@@ -893,12 +900,20 @@ class RouteHistory:
             silence = min(silence, 1)
         return silence, min(DIRECT_TLS_TIMEOUT, budget)
 
+    def direct_conflicts(self, now):
+        # Under the history lock, let fresh connection trouble override older live streams.
+        conflicts = {flow.endpoint for flow in self.transfers if not flow.direct or flow.stalled}
+        conflicts.update(peer for peer, (expires, _, both) in self.short_waits.items() if both and now < expires)
+        conflicts.update(peer for (peer, path), (count, until, _, _) in self.failures.items()
+                         if path == "direct" and count >= 2 and now < until + DIRECT_RECONNECT_GRACE)
+        return conflicts
+
     def direct_services(self):
         now = monotonic()
         with self.lock:
             eligible = {flow.endpoint for flow in self.transfers if flow.direct and flow.current()
                         and min(flow.sent, flow.received) >= 1024 and now - flow.last_received < 120}
-            return eligible.difference(flow.endpoint for flow in self.transfers if not flow.direct or flow.stalled)
+            return eligible - self.direct_conflicts(now)
 
 
 def linux_tcp_connections(ss, peers=None):
@@ -937,7 +952,11 @@ def linux_tcp_connections(ss, peers=None):
                     # A TCP handshake alone can succeed even when the service is unreachable.
                     sent = int(stats.get("bytes_acked", 0)) - 1  # TCP counts the initial SYN.
                     received = int(stats.get("bytes_received", 0))
-                    healthy = uid > 0 and min(sent, received) >= 1024 and int(stats.get("lastrcv", 120000)) < 120000
+                    # ss reports the age of each direction in milliseconds, including on native sockets.
+                    recv_age = int(stats.get("lastrcv", 120000))
+                    send_age = int(stats.get("lastsnd", recv_age))
+                    unanswered = RESPONSE_CHECK_DELAY * 1000 <= send_age < recv_age
+                    healthy = uid > 0 and min(sent, received) >= 1024 and recv_age < 120000 and not unanswered
                     peers[flow] = ((uid, remote, ports[1]), healthy, (sent, received))
     return connections
 
@@ -979,15 +998,16 @@ def preserve_linux_tcp(inbound, history=None):
         now = monotonic()
         next_check = now + 2
         transfers = ()
+        conflicts = set()
         sample_generation = 0
         if history is not None:
             with history.lock:
                 transfers = tuple(history.transfers)
+                conflicts = history.direct_conflicts(now)
                 sample_generation = history.generation
         with suppress(OSError, subprocess.SubprocessError):
             peers = {}
             connections = linux_tcp_connections(ss, peers if history is not None else None)
-            conflicts = {transfer.endpoint for transfer in transfers if not transfer.direct or transfer.stalled}
             for flow, (cookie, target, baseline) in list(active.items()):
                 if connections.get(flow) != cookie:
                     if change(flow[0].version, "del", flow, target):

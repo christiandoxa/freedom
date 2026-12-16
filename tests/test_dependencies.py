@@ -626,6 +626,25 @@ class DependencyTests(unittest.TestCase):
         history.transfers.remove(fallback)
         self.assertEqual(history.direct_services(), {endpoint})
 
+    def test_new_handshake_trouble_overrides_old_streams_only_for_the_affected_service(self):
+        endpoint = ip_address("192.0.2.1"), 443
+        other = endpoint[0], 8443
+        history = freedom.RouteHistory()
+        with patch("freedom.monotonic", return_value=100) as clock:
+            for peer in (endpoint, other):
+                history.record(freedom.TLSTransfer(peer, 2048, 4096), 0.1, 0)
+            history.note_short_wait(endpoint, 0, 95, True)
+            self.assertEqual(history.direct_services(), {other})
+            clock.return_value = 121
+            self.assertEqual(history.direct_services(), {endpoint, other})
+            history.finish(history.admit(endpoint, "direct", 0), False)
+            self.assertEqual(history.direct_services(), {endpoint, other})
+            history.finish(history.admit(endpoint, "direct", 0), False)
+            clock.return_value = 124
+            self.assertEqual(history.direct_services(), {other})
+            history.finish(history.admit(endpoint, "direct", 0), True)
+            self.assertEqual(history.direct_services(), {endpoint, other})
+
     def test_unanswered_stream_loses_preference_but_remains_usable(self):
         client, left = socket.socketpair()
         peer, right = socket.socketpair()
@@ -1400,6 +1419,35 @@ class DependencyTests(unittest.TestCase):
                 commands = [c.args[0] for c in run.call_args_list]
                 self.assertCountEqual([cmd[4:] for cmd in commands if cmd[3] == "add"],
                                       [cmd[4:] for cmd in commands if cmd[3] == "del"])
+
+    def test_linux_unanswered_native_send_stops_renewing_the_preference(self):
+        flow = "0 0 192.0.2.1:51111 8.8.8.8:443 uid:42 sk:11 bytes_acked:5121 bytes_received:4096 "
+        for times, healthy in (("lastsnd:100 lastrcv:31000", True),
+                               ("lastsnd:31000 lastrcv:31100", False),
+                               ("lastsnd:31100 lastrcv:31000", True),
+                               ("lastsnd:31000 lastrcv:20", True)):
+            with self.subTest(times=times), patch("freedom.subprocess.check_output", return_value=flow + times):
+                peers = {}
+                sockets = freedom.linux_tcp_connections("ss", peers)
+                self.assertEqual(peers[next(iter(sockets))][1], healthy)
+
+    def test_linux_pins_native_sockets_before_withdrawing_a_failed_preference(self):
+        rules = b'[{"priority":32766,"table":"254"}]'
+        flow = "0 0 192.0.2.1:51111 8.8.8.8:443 uid:42 sk:11 bytes_acked:4096 bytes_received:8192 lastrcv:10"
+        sibling = flow.replace("51111", "51112").replace("sk:11", "sk:12")
+        history = freedom.RouteHistory()
+        endpoint = ip_address("8.8.8.8"), 443
+        with patch("freedom.shutil.which", side_effect=lambda name, **_: name), \
+                patch("freedom.subprocess.check_output", side_effect=[flow, rules, flow + "\n" + sibling]), \
+                patch("freedom.subprocess.run", return_value=Mock(returncode=0)) as run, \
+                patch("freedom.monotonic", return_value=100) as clock:
+            with freedom.preserve_linux_tcp({"route_address": ["0.0.0.0/0"]}, history) as prune:
+                for _ in range(2):
+                    history.finish(history.admit(endpoint, "direct", 0), False)
+                clock.return_value = 103
+                prune()
+                self.assertEqual([(call.args[0][3], "uidrange" in call.args[0]) for call in run.call_args_list],
+                                 [("add", False), ("add", True), ("add", False), ("del", True)])
 
     def test_linux_relearns_a_preserved_socket_only_after_fresh_two_way_progress(self):
         rules = b'[{"priority":32766,"table":"254"}]'
