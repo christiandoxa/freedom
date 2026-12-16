@@ -7,6 +7,7 @@ from ipaddress import ip_address
 import socket
 from threading import Event
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -22,8 +23,9 @@ class HandshakeTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch("freedom.relay_address", lambda host, _: ip_address(host)))
+        self.relay = SimpleNamespace(available=False, ipv4_only=False, starting_until=0)
         self.port, egress, self.secret = self.stack.enter_context(
-            freedom.adaptive_tls_listener(history=self.history))
+            freedom.adaptive_tls_listener(self.relay, history=self.history))
         self.backend = self.stack.enter_context(socket.socket())
         self.backend.bind(("127.0.0.1", egress))
         self.backend.listen(64)
@@ -63,6 +65,82 @@ class HandshakeTests(unittest.TestCase):
         client = self.client(8443)
         self.answer(self.accept_direct(8443))
         self.check_reply(client)
+
+    def reset_paths(self, count):
+        clients = [self.client(443) for _ in range(count)]
+        for path in ("direct", "fragmented"):
+            streams = [self.accept_direct(443, path) for _ in clients]
+            for stream in streams:
+                stream.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                with stream.makefile("rb") as reader:
+                    self.assertEqual(reader.read(len(HELLO)), HELLO)
+                stream.close()
+        return clients
+
+    def test_relay_startup_keeps_the_first_client_after_both_paths_reset(self):
+        self.relay.starting_until = monotonic() + 4
+        clients = self.reset_paths(2)
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(
+                lambda: self.history.events["relay_waits"] == 2, timeout=1))
+            self.assertFalse(self.history.handshake_load or self.history.active)
+        clients[1].close()
+        self.check_fresh_connection()
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(lambda: self.history.handshakes == 1, timeout=1))
+        self.relay.available = True
+        self.answer(self.accept_direct(443, "relay"))
+        self.check_reply(clients[0])
+        self.close_pending(clients)
+
+    def test_relay_burst_waits_for_retry_budget_after_resets(self):
+        self.relay.available = True
+        clients = self.reset_paths(6)
+        first = [self.accept_direct(443, "relay") for _ in range(2)]
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(
+                lambda: self.history.events["recovery_waits"] == 4, timeout=1))
+            self.assertEqual(len(self.history.retries), freedom.ENDPOINT_RETRY_LIMIT)
+            self.assertEqual(self.history.retry_count, 2)
+            self.assertEqual(sum(self.history.handshake_load.values()), 2)
+        self.check_fresh_connection()
+        for stream in first:
+            self.answer(stream)
+        for _ in range(4):
+            self.answer(self.accept_direct(443, "relay"))
+        for client in clients:
+            self.check_reply(client)
+        self.close_pending(clients)
+        self.assertFalse(self.history.events["limited_retries"])
+
+    def test_recent_resets_allow_earlier_relay_while_direct_can_still_win(self):
+        self.relay.available = True
+        self.history.capacity = 4
+        endpoint = ip_address("192.0.2.1"), 443
+        for path in ("direct", "fragmented"):
+            self.history.failures[endpoint, path] = (1, monotonic() - 2, 0, None)
+        busy = self.history.admit(endpoint, "relay", 0)
+        with patch("freedom.SILENT_TLS_FALLBACK_DELAY", 0.05):
+            client = self.client(443)
+            direct = self.accept_direct(443)
+            self.accept_direct(443, "fragmented")
+            with self.history.lock:
+                self.assertTrue(self.history.lock.wait_for(
+                    lambda: self.history.events["limited_retries"], timeout=2.5))
+            self.history.finish(busy, True)
+            self.backend.settimeout(3.5)
+            self.accept_direct(443, "relay")
+            self.answer(direct)
+            self.check_reply(client)
+        self.assertNotIn((endpoint, "direct"), self.history.failures)
+
+    def test_relay_startup_deadline_releases_parked_clients(self):
+        self.relay.starting_until = monotonic() + 0.4
+        clients = self.reset_paths(1)
+        self.assertEqual(clients[0].sock.recv(1), b"")
+        self.close_pending(clients)
+        self.assertEqual(self.history.events["relay_waits"], 1)
+        self.assertFalse(self.history.handshake_load or self.history.active)
 
     def recovering_clients(self, counts, leads=None):
         clients = []

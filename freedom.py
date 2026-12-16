@@ -77,6 +77,7 @@ SILENT_TLS_FALLBACK_DELAY = 2
 HALF_CLOSE_IDLE_TIMEOUT = 120
 RELAY_HEALTH_INTERVAL = 5
 RELAY_RECOVERY_TIMEOUT = 60
+RELAY_STARTUP_GRACE = 35
 LINUX_ROUTE_TABLE = 18443
 LINUX_ROUTE_RULE_PRIORITY = 18443
 LINUX_PRESERVE_PRIORITY = LINUX_ROUTE_RULE_PRIORITY - 1
@@ -640,6 +641,14 @@ class RouteHistory:
         # Reserve the last quarter for destinations with little or no usage.
         return total < limit - limit // 4 or own < max(1, limit // 16)
 
+    def _can_retry(self, endpoint):
+        now = monotonic()
+        while self.retries and now - self.retries[0][0] >= 1:
+            self.retries.popleft()
+        busy = sum(peer == endpoint and route != "direct" for (peer, route), _ in self.active.values())
+        recent = sum(peer == endpoint for _, peer in self.retries)
+        return self._retry_available(self.retry_count, busy) and self._retry_available(len(self.retries), recent)
+
     def handshake_available(self, total, own, endpoint, parked=0):
         if total >= self.capacity:
             return False
@@ -689,17 +698,19 @@ class RouteHistory:
     def admit(self, endpoint, path, generation, *, recover=False, deadline=None, wait_for_recovery=None):
         with self.lock:
             key = endpoint, path
+
+            def ready():
+                return generation != self.generation or (
+                    key not in self.probes and (path != "relay" or self._can_retry(endpoint)))
+
             now = monotonic()
-            if recover and key in self.probes and generation == self.generation:
+            if recover and not ready():
                 previous = self.failures.get(key)
                 estimate = self._latency_estimate(previous[3] if previous else None, now)
                 wait = max(1.5, estimate if estimate is not None else SILENT_TLS_FALLBACK_DELAY)
                 wait = min(3.5, wait + (0.5 if now < self.loss_until else 0))
                 if deadline is not None:
                     wait = min(wait, deadline - now)
-
-                def ready():
-                    return key not in self.probes or generation != self.generation
 
                 self.events["recovery_waits"] += 1
                 try:
@@ -719,12 +730,7 @@ class RouteHistory:
                 self.events["cooldown_skips"] += 1
                 return None
             if path != "direct":
-                while self.retries and now - self.retries[0][0] >= 1:
-                    self.retries.popleft()
-                busy = sum(peer == endpoint and route != "direct" for (peer, route), _ in self.active.values())
-                recent = sum(peer == endpoint for _, peer in self.retries)
-                if (not self._retry_available(self.retry_count, busy)
-                        or not self._retry_available(len(self.retries), recent)):
+                if not self._can_retry(endpoint):
                     self.events["limited_retries"] += 1
                     return None
                 self.retries.append((now, endpoint))
@@ -1498,10 +1504,10 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
         server.history.lock.notify_all()
 
         def available():
-            return server.loop is None or (ready() and server.peer_available(peer))
+            return server.loop is None or (ready() and server.peer_available(peer, resuming=True))
 
         if not server.history.wait_for_client(self.check_client, available, timeout) or server.loop is None:
-            return False
+            raise TimeoutError
         del server.parked[request]
         server.load[peer] += 1
         return True
@@ -1594,6 +1600,11 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                                                         first_byte_deadline=first_byte_deadline,
                                                         check_client=self.check_client)
                     if selected not in pending:
+                        # A reset must release its retry slot before another path is admitted.
+                        for path, (ticket, stream) in list(attempts.items()):
+                            if stream is not None and stream not in candidates:
+                                history.finish(ticket, False)
+                                del attempts[path]
                         return selected, response
                     path, take = pending.pop(selected)
                     stream = start(take())
@@ -1631,8 +1642,14 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 return selected, response
             relay_after = monotonic()
             if (pending or candidates) and not any(candidates.values()):
-                # Start the same-route attempt early while preserving the direct budget before relay use.
-                relay_after = max(relay_after, direct_deadline)
+                # Keep the full direct head start unless both paths recently failed for this service.
+                with history.lock:
+                    failed_both = all(
+                        (failure := history.failures.get((endpoint, path))) and relay_after - failure[1] < 60
+                        for path in ("direct", "fragmented")
+                    )
+                if not failed_both or not relay_available():
+                    relay_after = max(relay_after, direct_deadline)
             launch(direct_dials, "fragmented", lambda: dial(host, "fragmented", 3))
             same_route_deadline = relay_after + budget
 
@@ -1640,6 +1657,16 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             selected, response = wait_until(relay_after + grace)
             if selected is not None:
                 return selected, response
+            if relay is not None and not pending and not candidates and not relay_available():
+                now = monotonic()
+                wait = relay.starting_until - now
+                if wait > 0:
+                    with history.lock:
+                        history.events["relay_waits"] += 1
+                        try:
+                            self.wait_for_recovery(lambda: relay_available() or generation != history.generation, wait)
+                        finally:
+                            history.record_wait(now)
             excluded = self.server.excluded_routes + self.server.history.system_routes
             if not relay_available() or relay_address(host, excluded) is None:
                 return finish_direct()
@@ -1647,12 +1674,13 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             address = None
             lookup_finished = False
 
-            def dial_relay(timeout):
+            def dial_relay():
                 nonlocal address, lookup_finished
                 if not lookup_finished:
                     address = relay_destination(host, hello, relay.ipv4_only, excluded)
                     lookup_finished = True
-                if address is not None:
+                timeout = deadline - monotonic()
+                if address is not None and timeout > 0 and relay_available():
                     return dial(address, "relay", timeout)
 
             deadline = monotonic() + 15
@@ -1666,8 +1694,9 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                     relay_dial.close()
                     return finish_direct()
                 if relay_ready is None and relay_stream not in candidates:
-                    relay_ready = launch(relay_dial, "relay", lambda remaining=remaining: dial_relay(remaining))
-                    if relay_ready is None:
+                    relay_ready = launch(relay_dial, "relay", dial_relay,
+                                         recover_by=deadline if not pending and not candidates else None)
+                    if relay_ready is None and not pending and not candidates:
                         return finish_direct()
                 selected, response = wait_until(min(deadline, now + interval), retry=True)
                 if selected is not None:
@@ -1793,7 +1822,7 @@ class TLSFallbackServer(ThreadingHTTPServer):
             self.release_handshake()
             raise
 
-    def peer_available(self, endpoint):
+    def peer_available(self, endpoint, *, resuming=False):
         history = self.history
         active = len(self.peers) - len(self.waiting) - len(self.parked)
 
@@ -1802,7 +1831,9 @@ class TLSFallbackServer(ThreadingHTTPServer):
             # Keep the per-peer limit while its clients share the same recovery result.
             if (peer, "direct") in history.probes:
                 own += sum(other == peer for other in self.parked.values())
-            return (history.handshake_available(active, own, peer, len(self.parked))
+            # A parked client already counts towards the combined admission limit.
+            parked = 0 if resuming and peer == endpoint else len(self.parked)
+            return (history.handshake_available(active, own, peer, parked)
                     and history.direct_available(peer))
 
         if not eligible(endpoint):
@@ -2219,6 +2250,7 @@ class Relay:
         self.setup_proxy = None
         self.openvpn_api = None
         self.openvpn_ready = True
+        self.starting_until = 0
         port = loopback_port()
         secret = token_hex(24)
         self.config["inbounds"] = [{
@@ -2309,7 +2341,10 @@ class Relay:
             delay = 1
             while not stopping.is_set():
                 try:
+                    if self.prepare is not None:
+                        self.starting_until = monotonic() + RELAY_STARTUP_GRACE
                     with self.run(executable, directory, group, stopping):
+                        self.starting_until = 0
                         ready_at = monotonic()
                         next_status = ready_at + RELAY_HEALTH_INTERVAL
                         recover_by = ready_at + RELAY_RECOVERY_TIMEOUT

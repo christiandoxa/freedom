@@ -40,7 +40,7 @@ Run Freedom without options. No host list is required. Freedom uses local connec
 
 Freedom checks system routes about every five seconds. After a direct handshake failure or an unanswered transfer, it checks about once a second for five seconds. A change of gateway, interface or route clears recent latency estimates and retry cooldowns. Learned services need fresh traffic in both directions before they qualify again. Newly detected system destinations use direct TLS. A temporary failure to read the route table keeps the last known state. Restart Freedom to change the initial TUN exclusions or enable IPv6 if it was unavailable at startup.
 
-A new destination gets two seconds before a parallel attempt and up to 11 seconds of silence before relay fallback. Successful direct exchanges adjust those budgets per IP and TCP port to 0.4–3.5 seconds and 3–11 seconds, respectively. Samples expire after two minutes. A partial TLS response gets 1.5 seconds to make progress.
+A new destination gets two seconds before a parallel attempt and up to 11 seconds of silence before relay fallback. Successful direct exchanges adjust those budgets per IP and TCP port to 0.4–3.5 seconds and 3–11 seconds, respectively. Samples expire after two minutes. A partial TLS response gets 1.5 seconds to make progress. When both direct paths recently failed for the same IP and port, a ready relay can join the next silent handshake earlier. A direct response can still win.
 
 When at least half of four or more recent direct attempts to a destination fail, Freedom can start the parallel attempt within one second. Each IP and TCP port has its own history of up to 64 direct results. Freedom ignores results after 20 seconds and keeps at most 512 destination histories. A burst of TCP retransmissions gives previously fast connections more time to respond for six seconds. These system-wide counters only indicate possible packet loss. Unrelated connections can affect them.
 
@@ -68,7 +68,7 @@ When the listener reaches its reader or total connection limit, additional conne
 
 While a TLS client waits for a slot or a recovery check, Freedom checks for disconnects at intervals of up to 50 ms. During connection setup, a disconnect interrupts pending CONNECT requests to the local backend. Each worker keeps its slot until it exits. Freedom can buffer up to 64 KiB of early data while watching for a disconnect and sends it only to the selected connection. Beyond this limit, unread data can delay detection of a disconnect.
 
-Automatic retries share a limit of 32 concurrent attempts and 32 starts per second. One IP and port can use at most eight of each across all backup paths. Freedom reserves the last quarter of each budget for destinations with little or no usage. This also applies to background workers that keep running after another path wins.
+Automatic retries share a limit of 32 concurrent attempts and 32 starts per second. One IP and port can use at most eight of each across all backup paths. Freedom reserves the last quarter of each budget for destinations with little or no usage. This also applies to background workers that keep running after another path wins. If both direct paths close and the relay budget is full, the client can wait for a retry slot within the recovery time limit. These waits also count towards `recovery_waits`.
 
 About every two seconds Freedom checks its CPU use, available memory, active TLS streams and, where available, spare file descriptors. Under CPU or stream pressure the handshake budget drops by up to four slots per check, leaving room for a new destination when possible. Memory and file descriptor limits apply immediately. Capacity recovers by up to four slots per check. Established streams stay open. Missing measurements are skipped. If the temporary rule file cannot be created, macOS and Windows keep the initial routing configuration.
 
@@ -91,6 +91,8 @@ For unattended runs, install the dependencies before starting Freedom.
 Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at `http://127.0.0.1:18443`.
 
 ## Automatic relay
+
+If both direct paths close before the built-in relay is ready, the client can wait for the remainder of a 35-second window from the start of relay setup. Waiting frees the handshake slot. The summary counts these waits as `relay_waits` and includes them in `max_queue_ms`. An application with a shorter timeout may need to reconnect once the terminal reports `Built-in relay is ready.`
 
 On Linux, macOS, and Windows, Freedom prepares a temporary relay profile with the [Tor Expert Bundle](https://www.torproject.org/download/tor/) and [RiseupVPN](https://riseup.net/vpn) when no local profile is available. Relay use depends on the outcome of each TLS handshake. The relay can see the destination of a connection. The client still verifies the server certificate end to end. Freedom continues to try both direct TLS modes while the relay reconnects. After about one minute without a connected relay, Freedom restarts it in the background.
 
