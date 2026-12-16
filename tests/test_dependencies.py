@@ -645,6 +645,28 @@ class DependencyTests(unittest.TestCase):
             history.finish(history.admit(endpoint, "direct", 0), True)
             self.assertEqual(history.direct_services(), {endpoint, other})
 
+    def test_recent_direct_reply_isolates_a_slow_stream_on_the_same_service(self):
+        history = freedom.RouteHistory()
+        endpoint = ip_address("192.0.2.1"), 443
+        with patch("freedom.monotonic", return_value=100) as clock:
+            slow, live = [freedom.TLSTransfer(endpoint, 2048, 4096) for _ in range(2)]
+            for flow in (slow, live):
+                history.record(flow, 0.1, 0)
+            slow.waiting_since = 100
+            clock.return_value += freedom.RESPONSE_CHECK_DELAY
+            history.check_progress()
+            self.assertFalse(history.direct_services())
+            live.last_received = clock.return_value
+            self.assertEqual(history.direct_services(), {endpoint})
+            self.assertTrue(slow.stalled)
+            live.waiting_since = clock.return_value
+            self.assertFalse(history.direct_services())
+            live.waiting_since = None
+            history.note_short_wait(endpoint, 0, clock.return_value - 5, True)
+            self.assertFalse(history.direct_services())
+            clock.return_value += freedom.RESPONSE_CHECK_DELAY
+            self.assertFalse(history.direct_services())
+
     def test_unanswered_stream_loses_preference_but_remains_usable(self):
         client, left = socket.socketpair()
         peer, right = socket.socketpair()

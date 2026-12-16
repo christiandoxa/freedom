@@ -474,6 +474,10 @@ class TLSTransfer:
         return (not self.closed and not self.stalled and self.sent > self.baseline[0]
                 and self.received > self.baseline[1])
 
+    def recent_direct(self, now, max_age):
+        return (self.direct and self.current() and min(self.sent, self.received) >= 1024
+                and now - self.last_received < max_age)
+
 
 def available_memory():
     if sys.platform == "win32":
@@ -901,8 +905,12 @@ class RouteHistory:
         return silence, min(DIRECT_TLS_TIMEOUT, budget)
 
     def direct_conflicts(self, now):
-        # Under the history lock, let fresh connection trouble override older live streams.
-        conflicts = {flow.endpoint for flow in self.transfers if not flow.direct or flow.stalled}
+        # A slow reply on one stream need not disqualify a responsive sibling.
+        conflicts = {flow.endpoint for flow in self.transfers if flow.stalled}
+        if conflicts:
+            conflicts.difference_update(flow.endpoint for flow in self.transfers
+                                        if flow.waiting_since is None and flow.recent_direct(now, RESPONSE_CHECK_DELAY))
+        conflicts.update(flow.endpoint for flow in self.transfers if not flow.direct)
         conflicts.update(peer for peer, (expires, _, both) in self.short_waits.items() if both and now < expires)
         conflicts.update(peer for (peer, path), (count, until, _, _) in self.failures.items()
                          if path == "direct" and count >= 2 and now < until + DIRECT_RECONNECT_GRACE)
@@ -911,8 +919,7 @@ class RouteHistory:
     def direct_services(self):
         now = monotonic()
         with self.lock:
-            eligible = {flow.endpoint for flow in self.transfers if flow.direct and flow.current()
-                        and min(flow.sent, flow.received) >= 1024 and now - flow.last_received < 120}
+            eligible = {flow.endpoint for flow in self.transfers if flow.recent_direct(now, 120)}
             return eligible - self.direct_conflicts(now)
 
 
