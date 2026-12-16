@@ -6,7 +6,7 @@ from http.client import HTTPConnection
 from ipaddress import ip_address
 import socket
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -141,6 +141,62 @@ class HandshakeTests(unittest.TestCase):
         self.close_pending(clients)
         self.assertEqual(self.history.events["relay_waits"], 1)
         self.assertFalse(self.history.handshake_load or self.history.active)
+
+    def test_short_client_waits_advance_backups_without_penalizing_direct(self):
+        self.relay.available = True
+        endpoint = ip_address("192.0.2.1"), 443
+        # The first two clients give up before the usual fallback delay.
+        for attempt in range(2):
+            client = self.client(443)
+            first = self.accept_direct(443)
+            first.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            with first.makefile("rb") as reader:
+                self.assertEqual(reader.read(len(HELLO)), HELLO)
+            if attempt:
+                self.backend.settimeout(0.7)
+                self.accept_direct(443, "fragmented")
+            sleep(0.3)
+            self.close_pending([client])
+            self.assertFalse(self.history.failures)
+            self.check_fresh_connection()
+
+        client = self.client(443)
+        direct = self.accept_direct(443)
+        self.accept_direct(443, "fragmented")
+        self.accept_direct(443, "relay")
+        self.answer(direct)
+        self.check_reply(client)
+        self.close_pending([client])
+        self.assertNotIn(endpoint, self.history.short_waits)
+        self.assertEqual(self.history.events["short_client_waits"], 2)
+        self.assertFalse(self.history.retry_count)
+
+    def test_short_waits_expire_and_do_not_follow_a_route_change(self):
+        endpoint = ip_address("192.0.2.1"), 443
+        with patch("freedom.monotonic", return_value=10):
+            self.history.note_short_wait(endpoint, 0, 9.95, False)
+            self.history.note_short_wait(endpoint, 0, 5, True)
+            self.assertFalse(self.history.short_waits)
+            for port in range(513):
+                self.history.note_short_wait((endpoint[0], port + 1), 0, 9.4, True)
+        self.assertEqual(len(self.history.short_waits), 512)
+        self.assertNotIn((endpoint[0], 1), self.history.short_waits)
+        self.assertEqual(self.history.short_waits[endpoint][0], 30)
+        with patch("freedom.existing_route_prefixes", return_value=[]):
+            self.history.refresh()
+        self.history.note_short_wait(endpoint, 0, monotonic() - 0.5, True)
+        self.assertFalse(self.history.short_waits)
+
+    def test_partial_tls_reply_does_not_teach_a_short_client_wait(self):
+        client = self.client(443)
+        first = self.accept_direct(443)
+        first.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        with first.makefile("rb") as reader:
+            self.assertEqual(reader.read(len(HELLO)), HELLO)
+        first.sendall(b"\x16\x03")
+        sleep(0.3)
+        self.close_pending([client])
+        self.assertFalse(self.history.short_waits or self.history.failures)
 
     def recovering_clients(self, counts, leads=None):
         clients = []

@@ -565,6 +565,7 @@ class RouteHistory:
         self.tcp_sample = None
         self.loss_until = 0
         self.outcomes = {}
+        self.short_waits = {}
         self.retries = deque()
         self.retry_count = 0
         self.dialing = Counter()
@@ -623,6 +624,7 @@ class RouteHistory:
             self.tcp_sample = None
             self.loss_until = 0
             self.outcomes.clear()
+            self.short_waits.clear()
             self.events["route_changes"] += 1
             for transfer in self.transfers:
                 transfer.baseline = transfer.sent, transfer.received
@@ -791,6 +793,8 @@ class RouteHistory:
                 return
             now = monotonic()
             if path == "direct":
+                if success:
+                    self.short_waits.pop(endpoint, None)
                 results = self.outcomes.pop(endpoint, None)
                 if results is None:
                     if len(self.outcomes) >= 512:
@@ -856,6 +860,22 @@ class RouteHistory:
             if len(self.timings) >= 512:
                 self.timings.pop(next(iter(self.timings)))
             self.timings[transfer.endpoint] = mean, deviation, now + 120
+
+    def note_short_wait(self, endpoint, generation, started, tried_both):
+        # A silent cancellation can suggest a client deadline, but is not a path failure.
+        now = monotonic()
+        elapsed = now - started
+        if not 0.25 <= elapsed <= 3.5:
+            return
+        with self.lock:
+            if generation != self.generation:
+                return
+            self.short_waits.pop(endpoint, None)
+            if len(self.short_waits) >= 512:
+                self.short_waits.pop(next(iter(self.short_waits)))
+            # Leave at least two thirds of the observed wait for a backup to answer.
+            self.short_waits[endpoint] = now + 20, elapsed / 6, tried_both
+            self.events["short_client_waits"] += 1
 
     def timeouts(self, endpoint):
         now = monotonic()
@@ -1549,10 +1569,16 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
         attempts = {}
         completed = False
         winner = None
+        started = monotonic()
         try:
             winner, response = self.race(host, hello, candidates, dial, start, endpoint, generation, attempts)
             completed = True
             return winner, response
+        except (ConnectionAbortedError, ConnectionResetError):
+            if ("direct" in attempts or "fragmented" in attempts) and not any(candidates.values()):
+                tried_both = "fragmented" in attempts or "relay" in attempts
+                history.note_short_wait(endpoint, generation, started, tried_both)
+            raise
         finally:
             for ticket, stream in attempts.values():
                 success = None
@@ -1567,6 +1593,11 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
         history = self.server.history
         silence, budget = history.timeouts(endpoint)
         grace = 1.5
+        with history.lock:
+            until, head_start, tried_both = history.short_waits.get(endpoint, (0, 0, False))
+        short_wait = monotonic() < until
+        if short_wait:
+            silence = min(silence, head_start)
         relay = self.server.relay
         with ExitStack() as direct_dials, ExitStack() as relay_dial:
             pending = {}
@@ -1641,7 +1672,9 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             if selected is not None:
                 return selected, response
             relay_after = monotonic()
-            if (pending or candidates) and not any(candidates.values()):
+            if short_wait and tried_both and not any(candidates.values()) and relay_available():
+                grace = min(grace, head_start)
+            elif (pending or candidates) and not any(candidates.values()):
                 # Keep the full direct head start unless both paths recently failed for this service.
                 with history.lock:
                     failed_both = all(
