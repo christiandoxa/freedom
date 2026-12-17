@@ -51,31 +51,40 @@ class HandshakeTests(unittest.TestCase):
         self.assertIn(b"Basic " + b64encode(f"{path}:{self.secret}".encode()), data)
         return stream
 
-    def answer(self, stream):
+    def read_hello(self, stream):
         stream.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
         with stream.makefile("rb") as reader:
             self.assertEqual(reader.read(len(HELLO)), HELLO)
+
+    def answer(self, stream):
+        self.read_hello(stream)
         stream.sendall(b"ok")
 
     def check_reply(self, client):
         with client.sock.makefile("rb") as reader:
             self.assertEqual(reader.read(2), b"ok")
 
-    def check_fresh_connection(self):
-        client = self.client(8443)
-        self.answer(self.accept_direct(8443))
+    def check_fresh_connection(self, target=8443):
+        client = self.client(target)
+        self.answer(self.accept_direct(target))
         self.check_reply(client)
+        return client
 
     def reset_paths(self, count):
         clients = [self.client(443) for _ in range(count)]
         for path in ("direct", "fragmented"):
             streams = [self.accept_direct(443, path) for _ in clients]
             for stream in streams:
-                stream.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
-                with stream.makefile("rb") as reader:
-                    self.assertEqual(reader.read(len(HELLO)), HELLO)
+                self.read_hello(stream)
                 stream.close()
         return clients
+
+    def parked_client(self):
+        self.relay.starting_until = monotonic() + 5
+        client, = self.reset_paths(1)
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(lambda: self.history.events["relay_waits"], timeout=1))
+        return client
 
     def test_relay_startup_keeps_the_first_client_after_both_paths_reset(self):
         self.relay.starting_until = monotonic() + 4
@@ -92,6 +101,64 @@ class HandshakeTests(unittest.TestCase):
         self.answer(self.accept_direct(443, "relay"))
         self.check_reply(clients[0])
         self.close_pending(clients)
+
+    def test_parked_client_uses_a_recovered_direct_path_before_relay_startup(self):
+        client = self.parked_client()
+        client.sock.sendall(b"early")
+        fresh = self.check_fresh_connection(443)
+        recovered = self.accept_direct(443)
+        self.answer(recovered)
+        self.check_reply(client)
+        client.sock.sendall(b"next")
+        with recovered.makefile("rb") as reader:
+            self.assertEqual(reader.read(9), b"earlynext")
+        self.close_pending([client, fresh])
+
+    def test_route_change_retries_a_parked_handshake_over_direct(self):
+        client = self.parked_client()
+        with patch("freedom.existing_route_prefixes", return_value=[]):
+            self.history.refresh()
+        self.answer(self.accept_direct(443))
+        self.check_reply(client)
+        self.close_pending([client])
+
+    def test_direct_recovery_can_win_while_the_relay_is_silent(self):
+        self.relay.available = True
+        client, = self.reset_paths(1)
+        relay = self.accept_direct(443, "relay")
+        self.read_hello(relay)
+        fresh = self.check_fresh_connection(443)
+        self.backend.settimeout(0.7)
+        self.answer(self.accept_direct(443))
+        self.check_reply(client)
+        self.assertEqual(relay.recv(1), b"")
+        self.close_pending([client, fresh])
+        self.assertEqual(self.history.retry_count, 0)
+
+    def test_failed_direct_recovery_can_still_use_the_starting_relay(self):
+        client = self.parked_client()
+        fresh = self.check_fresh_connection(443)
+        self.accept_direct(443).close()
+        with self.history.lock:
+            self.assertTrue(self.history.lock.wait_for(lambda: self.history.events["relay_waits"] == 2, timeout=1))
+            self.assertFalse(self.history.handshake_load)
+        self.relay.available = True
+        self.answer(self.accept_direct(443, "relay"))
+        self.check_reply(client)
+        self.close_pending([client, fresh])
+
+    def test_silent_recovery_releases_its_slot_until_the_relay_is_ready(self):
+        with patch("freedom.DIRECT_TLS_TIMEOUT", 0.4):
+            client = self.parked_client()
+            fresh = self.check_fresh_connection(443)
+            self.read_hello(self.accept_direct(443))
+            with self.history.lock:
+                self.assertTrue(self.history.lock.wait_for(lambda: self.history.events["relay_waits"] == 2, timeout=2))
+                self.assertFalse(self.history.handshake_load or self.history.active)
+            self.relay.available = True
+            self.answer(self.accept_direct(443, "relay"))
+            self.check_reply(client)
+            self.close_pending([client, fresh])
 
     def test_relay_burst_waits_for_retry_budget_after_resets(self):
         self.relay.available = True

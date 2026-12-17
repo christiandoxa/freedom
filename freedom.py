@@ -1687,7 +1687,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                         relay_dial.close()
 
             def finish_direct():
-                if direct_ready is None and not pending and not candidates:
+                if direct_ready is None and not retried_direct and not pending and not candidates:
                     # With no viable alternative, let one client check for recovery immediately.
                     launch(direct_dials, "direct", connect_direct, recover_by=same_route_deadline)
                 return wait_until(same_route_deadline)
@@ -1701,7 +1701,24 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             def connect_direct():
                 return dial(host, "direct", budget)
 
+            def direct_recovered():
+                if retried_direct or "direct" in attempts or "fragmented" in attempts:
+                    return False
+                results = history.outcomes.get(endpoint)
+                return generation != history.generation or (
+                    bool(results) and results[-1][1] and results[-1][0] >= started)
+
+            def retry_direct(deadline):
+                nonlocal retried_direct, direct_ready, same_route_deadline
+                with history.lock:
+                    if not direct_recovered():
+                        return
+                retried_direct = True
+                direct_ready = launch(direct_dials, "direct", connect_direct)
+                same_route_deadline = min(deadline, monotonic() + budget)
+
             started = monotonic()
+            retried_direct = False
             direct_ready = launch(direct_dials, "direct", connect_direct)
             direct_deadline = started + budget
             selected, response = wait_until(direct_deadline, partial_timeout=grace,
@@ -1728,15 +1745,40 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
             if selected is not None:
                 return selected, response
             if relay is not None and not pending and not candidates and not relay_available():
-                now = monotonic()
-                wait = relay.starting_until - now
-                if wait > 0:
+                startup_deadline = relay.starting_until
+
+                def startup_ready():
+                    return relay_available() or generation != history.generation or direct_recovered()
+
+                # A sibling handshake can prove recovery before the relay starts.
+                while not relay_available():
+                    now = monotonic()
+                    if now >= startup_deadline:
+                        break
+                    if pending or candidates:
+                        if now >= same_route_deadline:
+                            # Only the recovery dial is live here. Release it before parking again.
+                            pending.pop(direct_ready, None)
+                            direct_dials.close()
+                            ticket, stream = attempts.pop("direct")
+                            if stream is not None:
+                                del candidates[stream]
+                                stream.close()
+                            history.finish(ticket, False)
+                            continue
+                        selected, response = wait_until(min(same_route_deadline, now + 0.1))
+                        if selected is not None:
+                            return selected, response
+                        continue
                     with history.lock:
                         history.events["relay_waits"] += 1
                         try:
-                            self.wait_for_recovery(lambda: relay_available() or generation != history.generation, wait)
+                            self.wait_for_recovery(startup_ready, startup_deadline - now)
                         finally:
                             history.record_wait(now)
+                    if retried_direct or relay_available():
+                        break
+                    retry_direct(startup_deadline)
             excluded = self.server.excluded_routes + self.server.history.system_routes
             if not relay_available() or relay_address(host, excluded) is None:
                 return finish_direct()
@@ -1759,6 +1801,7 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                 remaining = deadline - now
                 if remaining <= 0:
                     break
+                retry_direct(deadline)
                 if not relay_available() or (lookup_finished and address is None):
                     pending.pop(relay_ready, None)
                     relay_dial.close()
@@ -1768,9 +1811,16 @@ class TLSFallbackHandler(BaseHTTPRequestHandler):
                                          recover_by=deadline if not pending and not candidates else None)
                     if relay_ready is None and not pending and not candidates:
                         return finish_direct()
-                selected, response = wait_until(min(deadline, now + interval), retry=True)
-                if selected is not None:
-                    return selected, response
+                # Notice direct recovery without speeding up the relay retry schedule.
+                next_relay = min(deadline, now + interval)
+                while True:
+                    wake = next_relay if retried_direct else min(next_relay, monotonic() + 0.1)
+                    selected, response = wait_until(wake, retry=True)
+                    if selected is not None:
+                        return selected, response
+                    if wake >= next_relay:
+                        break
+                    retry_direct(deadline)
         return None, b""
 
     def do_CONNECT(self):

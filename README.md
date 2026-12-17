@@ -98,6 +98,8 @@ Add `--proxy-only` to run a local sing-box HTTP proxy. Point the application at 
 
 If both direct paths close before the built-in relay is ready, the client can wait for the remainder of a 35-second window from the start of relay setup. Waiting frees the handshake slot. The summary counts these waits as `relay_waits` and includes them in `max_queue_ms`. An application with a shorter timeout may need to reconnect once the terminal reports `Built-in relay is ready.`
 
+While waiting for relay startup or a response, Freedom can retry the intact TLS ClientHello once after both direct paths close. It does so if the route changes or another direct handshake succeeds for the same IP and port during the wait. This retry keeps the original relay deadline and never resends application data.
+
 On Linux, macOS, and Windows, Freedom prepares a temporary relay profile with the [Tor Expert Bundle](https://www.torproject.org/download/tor/) and [RiseupVPN](https://riseup.net/vpn) when no local profile is available. Relay use depends on the outcome of each TLS handshake. The relay can see the destination of a connection. The client still verifies the server certificate end to end. Freedom continues to try both direct TLS modes while the relay reconnects. After about one minute without a connected relay, Freedom restarts it in the background.
 
 The built-in relay connects over IPv4. If the original destination uses public IPv6, Freedom can resolve the hostname from the ClientHello through the system resolver and use a public IPv4 address for that name. Existing private and specific system routes remain excluded.
