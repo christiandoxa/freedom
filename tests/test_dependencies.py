@@ -709,6 +709,35 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertFalse(history.transfers)
 
+    def test_route_changes_do_not_restart_a_pending_reply_timer(self):
+        def routes(paths, *, running):
+            paths.add(("default", "lan", clock.return_value))
+            return []
+
+        with patch("freedom.monotonic", return_value=100) as clock, patch("freedom.existing_route_prefixes", routes):
+            history = freedom.RouteHistory()
+            flow = freedom.TLSTransfer((ip_address("192.0.2.1"), 443), 2048, 4096)
+            history.record(flow, 0.1, 0)
+            flow.waiting_since = clock.return_value
+            clock.return_value += freedom.RESPONSE_CHECK_DELAY - 1
+            history.refresh()
+            clock.return_value += 1
+            history.check_progress()
+            self.assertTrue(flow.stalled)
+            history.refresh()
+            clock.return_value += 300
+            history.check_progress()
+            self.assertTrue(flow.stalled)
+            self.assertEqual(history.events["unanswered"], 1)
+            flow.received += 42
+            flow.last_received = clock.return_value
+            flow.waiting_since = None
+            history.check_progress()
+            self.assertEqual(history.events["resumed"], 1)
+            self.assertFalse(history.direct_services())
+            flow.sent += 42
+            self.assertEqual(history.direct_services(), {flow.endpoint})
+
     def test_recovery_before_cooldown_expires_without_a_route_change(self):
         history = freedom.RouteHistory()
         address = ip_address("192.0.2.1")
@@ -1452,6 +1481,40 @@ class DependencyTests(unittest.TestCase):
                 peers = {}
                 sockets = freedom.linux_tcp_connections("ss", peers)
                 self.assertEqual(peers[next(iter(sockets))][1], healthy)
+
+    def test_linux_repeated_sends_do_not_keep_a_silent_route_alive(self):
+        rules = b'[{"priority":32766,"table":"254"}]'
+        flow = "0 0 192.0.2.1:51111 8.8.8.8:443 uid:42 sk:11 lastsnd:100 "
+        samples = [flow + f"bytes_acked:{4096 + t} bytes_received:4096 lastrcv:{1000 * t + 200}"
+                   for t in range(0, 41, 5)]
+        samples.insert(1, rules)
+        samples.append(flow + "bytes_acked:5000 bytes_received:5000 lastrcv:10")
+        expected = {30: ["add"], 40: ["add", "del"], 45: ["add", "del", "add"]}
+        with patch("freedom.shutil.which", side_effect=lambda name, **_: name), \
+                patch("freedom.subprocess.check_output", side_effect=samples), \
+                patch("freedom.subprocess.run", return_value=Mock(returncode=0)) as run, \
+                patch("freedom.monotonic", return_value=0) as clock:
+            with freedom.preserve_linux_tcp({"route_address": ["0.0.0.0/0"]}, freedom.RouteHistory()) as prune:
+                for t in range(5, 46, 5):
+                    clock.return_value = t
+                    prune()
+                    if t in expected:
+                        actions = [c.args[0][3] for c in run.call_args_list if "uidrange" in c.args[0]]
+                        self.assertEqual(actions, expected[t])
+
+    def test_linux_reply_wait_ends_on_new_bytes_or_socket_reuse(self):
+        flow = "0 0 192.0.2.1:51111 8.8.8.8:443 uid:42 sk:11 bytes_acked:4096 bytes_received:4096 lastsnd:50 "
+        first = flow + "lastrcv:1000"
+        later = flow + "lastrcv:41000"
+        for sample in (later.replace("sk:11", "sk:22"), later.replace("received:4096", "received:5000")):
+            with self.subTest(sample=sample), patch("freedom.subprocess.check_output", side_effect=[first, sample, ""]):
+                pending, peers = {}, {}
+                freedom.linux_tcp_connections("ss", peers, pending)
+                sockets = freedom.linux_tcp_connections("ss", peers, pending)
+                self.assertTrue(peers[next(iter(sockets))][1])
+                self.assertEqual(len(pending), 1)
+                freedom.linux_tcp_connections("ss", {}, pending)
+                self.assertFalse(pending)
 
     def test_linux_pins_native_sockets_before_withdrawing_a_failed_preference(self):
         rules = b'[{"priority":32766,"table":"254"}]'

@@ -631,9 +631,8 @@ class RouteHistory:
             self.short_waits.clear()
             self.events["route_changes"] += 1
             for transfer in self.transfers:
+                # Keep the original wait for replies that span a route change.
                 transfer.baseline = transfer.sent, transfer.received
-                transfer.waiting_since = None
-                transfer.stalled = False
 
     @staticmethod
     def _latency_estimate(sample, now):
@@ -923,7 +922,7 @@ class RouteHistory:
             return eligible - self.direct_conflicts(now)
 
 
-def linux_tcp_connections(ss, peers=None):
+def linux_tcp_connections(ss, peers=None, pending=None):
     args = ["-H", "-n", "-t", "-e", "state", "established"]
     options = dict(text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=2)
     try:
@@ -934,6 +933,7 @@ def linux_tcp_connections(ss, peers=None):
             raise
         output = subprocess.check_output([ss, *args], **options)
     connections = {}
+    next_pending = {}
     for line in output.splitlines():
         fields = line.split()
         if len(fields) < 4:
@@ -962,9 +962,18 @@ def linux_tcp_connections(ss, peers=None):
                     # ss reports the age of each direction in milliseconds, including on native sockets.
                     recv_age = int(stats.get("lastrcv", 120000))
                     send_age = int(stats.get("lastsnd", recv_age))
+                    if pending is not None and uid > 0 and send_age < recv_age < 120000:
+                        # Measure the first unanswered send relative to the last received byte.
+                        key = flow, cookie, uid, received
+                        first = min(recv_age - send_age, pending.get(key, recv_age))
+                        next_pending[key] = first
+                        send_age = recv_age - first
                     unanswered = RESPONSE_CHECK_DELAY * 1000 <= send_age < recv_age
                     healthy = uid > 0 and min(sent, received) >= 1024 and recv_age < 120000 and not unanswered
                     peers[flow] = ((uid, remote, ports[1]), healthy, (sent, received))
+    if pending is not None:
+        pending.clear()
+        pending.update(next_pending)
     return connections
 
 
@@ -975,6 +984,7 @@ def preserve_linux_tcp(inbound, history=None):
     active = {}
     generation = history.generation if history else 0
     learned = {}
+    pending = {}
     targets = {}
     tun_sources = {ip_address(address.split("/")[0]) for address in inbound.get("address", ())}
     next_check = monotonic() + 2
@@ -1014,7 +1024,7 @@ def preserve_linux_tcp(inbound, history=None):
                 sample_generation = history.generation
         with suppress(OSError, subprocess.SubprocessError):
             peers = {}
-            connections = linux_tcp_connections(ss, peers if history is not None else None)
+            connections = linux_tcp_connections(ss, peers if history is not None else None, pending)
             for flow, (cookie, target, baseline) in list(active.items()):
                 if connections.get(flow) != cookie:
                     if change(flow[0].version, "del", flow, target):
@@ -1072,7 +1082,7 @@ def preserve_linux_tcp(inbound, history=None):
             excluded = tuple(map(ip_network, inbound.get("route_exclude_address", ())))
             with suppress(OSError, ValueError, subprocess.SubprocessError):
                 peers = {}
-                connections = linux_tcp_connections(ss, peers if history is not None else None)
+                connections = linux_tcp_connections(ss, peers if history is not None else None, pending)
                 for family in {network.version for network in networks}:
                     rules = json.loads(subprocess.check_output([ip, f"-{family}", "-N", "-j", "rule", "show"], timeout=2))
                     priorities = [rule["priority"] for rule in rules if "priority" in rule]
